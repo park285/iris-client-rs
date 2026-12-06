@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "iris-client-rs"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
