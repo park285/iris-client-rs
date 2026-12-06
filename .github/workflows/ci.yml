@@ -30,6 +30,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Python runtime
+        uses: ./.github/actions/python-runtime
+
       - name: Comment ban scan
         run: bash scripts/ci/verify-tools.sh scan
 

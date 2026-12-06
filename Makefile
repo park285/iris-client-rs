@@ -4,7 +4,7 @@ unexport CDPATH
 .PHONY: rust
 rust:
 	cargo fmt --all -- --check
-	python3 -I scripts/ci/cargo-clippy-gate.py .
+	scripts/ci/python-runner.sh -- -I scripts/ci/cargo-clippy-gate.py .
 	cargo test --workspace --locked
 
 .PHONY: rust-audit
