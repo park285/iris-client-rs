@@ -94,6 +94,185 @@ fn identity_mismatch_is_permanent_and_not_retryable() {
 }
 
 #[test]
+fn unexpected_response_bytes_is_not_retryable_for_idempotent_transport() {
+    let direct = transport(
+        true,
+        Some(Error::sentinel(Sentinel::UnexpectedResponseBytes)),
+    );
+    let wrapped = transport(
+        true,
+        Some(Error::sentinel(Sentinel::UnexpectedResponseBytes).context("decode response trailer")),
+    );
+    for error in [direct, wrapped] {
+        assert!(error.is(Sentinel::UnexpectedResponseBytes), "{error}");
+        assert!(error.is_transport() && !error.is_not_sent(), "{error}");
+        assert!(
+            !error.is(Sentinel::Retryable) && !error.is_retryable(),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn non_retryable_sentinels_block_transport_retry() {
+    let blocked = [
+        Sentinel::Permanent,
+        Sentinel::AuthFailed,
+        Sentinel::H3EgressDenied,
+        Sentinel::ResponseTooLarge,
+        Sentinel::UnexpectedResponseBytes,
+        Sentinel::ReplyStatusIdentityMismatch,
+        Sentinel::Http1ProbeOnly,
+        Sentinel::DuplicateQueryKey,
+        Sentinel::MissingH3CaCertFile,
+        Sentinel::Closed,
+    ];
+    for sentinel in blocked {
+        let idempotent = transport(true, Some(Error::sentinel(sentinel)));
+        assert!(
+            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
+            "{sentinel:?}: {idempotent}"
+        );
+        let not_sent = transport(
+            false,
+            Some(Error::not_sent("blocked", vec![Error::sentinel(sentinel)])),
+        );
+        assert!(
+            not_sent.is_not_sent()
+                && !not_sent.is_transport()
+                && !not_sent.is(Sentinel::Retryable)
+                && !not_sent.is_retryable(),
+            "{sentinel:?}: {not_sent}"
+        );
+    }
+    for status in [400_u16, 401, 403, 404] {
+        let idempotent = transport(true, Some(http(status, None)));
+        assert!(
+            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
+            "{status}: {idempotent}"
+        );
+        let not_sent = transport(
+            false,
+            Some(Error::not_sent("blocked", vec![http(status, None)])),
+        );
+        assert!(
+            !not_sent.is(Sentinel::Retryable) && !not_sent.is_retryable(),
+            "{status}: {not_sent}"
+        );
+    }
+}
+
+#[test]
+fn transient_transport_sentinels_keep_retry_classification() {
+    for sentinel in [Sentinel::ResponseDrainTimeout, Sentinel::DeadlineExceeded] {
+        let idempotent = transport(true, Some(Error::sentinel(sentinel)));
+        assert!(
+            idempotent.is_transport() && idempotent.is_retryable(),
+            "{sentinel:?}: {idempotent}"
+        );
+        let non_idempotent = transport(false, Some(Error::sentinel(sentinel)));
+        assert!(
+            non_idempotent.is_transport() && !non_idempotent.is_retryable(),
+            "{sentinel:?}: {non_idempotent}"
+        );
+        let not_sent = transport(
+            false,
+            Some(Error::not_sent(
+                "transient",
+                vec![Error::sentinel(sentinel)],
+            )),
+        );
+        assert!(
+            not_sent.is_not_sent() && !not_sent.is_transport() && not_sent.is_retryable(),
+            "{sentinel:?}: {not_sent}"
+        );
+    }
+    let epoch_mismatch = transport(true, Some(http(401, Some("AUTH_EPOCH_MISMATCH"))));
+    assert!(
+        epoch_mismatch.is_not_sent() && epoch_mismatch.is_retryable(),
+        "{epoch_mismatch}"
+    );
+}
+
+#[test]
+fn multi_child_wrap_blocks_retry_when_any_child_blocks_retry() {
+    let cases = [
+        Error::wrap(
+            "unexpected trailer after retryable status",
+            vec![
+                http(503, None),
+                Error::sentinel(Sentinel::UnexpectedResponseBytes),
+            ],
+        ),
+        Error::wrap(
+            "egress denied alongside retryable sentinel",
+            vec![
+                Error::sentinel(Sentinel::Retryable),
+                Error::sentinel(Sentinel::H3EgressDenied),
+            ],
+        ),
+        Error::wrap(
+            "closed alongside retryable status",
+            vec![http(503, None), Error::sentinel(Sentinel::Closed)],
+        ),
+        Error::wrap(
+            "nested transport alongside permanent sentinel",
+            vec![
+                transport(true, Some(http(503, None))),
+                Error::sentinel(Sentinel::Permanent),
+            ],
+        ),
+        transport(
+            true,
+            Some(Error::wrap(
+                "nested idempotent transport alongside permanent sentinel",
+                vec![transport(true, None), Error::sentinel(Sentinel::Permanent)],
+            )),
+        ),
+    ];
+    for error in cases {
+        let with_context = error.clone().context("post /reply");
+        for candidate in [error, with_context] {
+            assert!(
+                !candidate.is(Sentinel::Retryable) && !candidate.is_retryable(),
+                "{candidate}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_retryable_http_statuses_block_idempotent_transport_retry() {
+    for status in [202_u16, 300, 304] {
+        let idempotent = transport(true, Some(http(status, None)));
+        assert!(
+            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
+            "{status}: {idempotent}"
+        );
+        let not_sent = transport(
+            false,
+            Some(Error::not_sent("blocked", vec![http(status, None)])),
+        );
+        assert!(
+            !not_sent.is(Sentinel::Retryable) && !not_sent.is_retryable(),
+            "{status}: {not_sent}"
+        );
+    }
+    for retryable_http in [
+        http(500, None),
+        http(503, None),
+        http(429, None),
+        http(401, Some("AUTH_EPOCH_MISMATCH")),
+    ] {
+        let wrapped = transport(true, Some(retryable_http));
+        assert!(
+            wrapped.is(Sentinel::Retryable) && wrapped.is_retryable(),
+            "{wrapped}"
+        );
+    }
+}
+
+#[test]
 fn transport_error_display_redacts_url_secrets() {
     let error = Error::transport(TransportError {
         op: "post".to_owned(),
