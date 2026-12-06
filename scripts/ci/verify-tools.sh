@@ -4,7 +4,7 @@ set -euo pipefail
 readonly AST_GREP_VERSION=0.51.3
 readonly TLA2TOOLS_VERSION=1.7.4
 readonly TLA2TOOLS_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-readonly ELAN_VERSION=4.3.0
+readonly ELAN_VERSION=4.5.0
 readonly TLC_TIMEOUT_SECONDS="${TLC_TIMEOUT_SECONDS:-600}"
 
 CACHE_ROOT="${IRIS_STACK_TOOL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/iris-stack-tools}"
@@ -47,8 +47,8 @@ ast_grep_sha256() {
 
 elan_sha256() {
   case "$1" in
-    x86_64) printf '%s\n' 0c71472fa3ac34871dc1e2539993cca222d7656b42a1469f8f8c97c22f9adab2 ;;
-    aarch64) printf '%s\n' a1a3359c09e2a9f016bd241393ca79ad5f88eb1e4d45bb0215d799f3e55f08a3 ;;
+    x86_64) printf '%s\n' 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 ;;
+    aarch64) printf '%s\n' bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695 ;;
     *) return 1 ;;
   esac
 }
