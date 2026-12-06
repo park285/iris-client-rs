@@ -1,0 +1,203 @@
+use std::future::ready;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use http::Method;
+use http::header::CONTENT_TYPE;
+
+use super::support::{Reply, Server, constant, serve_protected, success_for};
+use crate::client::RoomEventsQuery;
+use crate::error::chain_text;
+use crate::types::MediaChunkRequest;
+
+async fn echoing(body: &'static str) -> Server {
+    constant(move || Reply::json(200, body)).await
+}
+
+#[tokio::test]
+async fn rooms_and_members_decode_from_their_paths() {
+    let rooms = echoing(r#"{"rooms":[{"chatId":100},{"chatId":200}]}"#).await;
+    let listed = rooms.client().get_rooms().await.expect("rooms");
+    let ids: Vec<i64> = listed.rooms.iter().map(|room| room.chat_id).collect();
+    assert_eq!(ids, [100, 200]);
+    assert_eq!(rooms.protected()[0].target, "/rooms");
+    let members =
+        echoing(r#"{"chatId":100,"members":[{"userId":1,"nickname":"alice"}],"totalCount":1}"#)
+            .await;
+    let client = members.client();
+    let listed = client.get_members(100).await.expect("members");
+    assert_eq!((listed.chat_id, listed.total_count), (100, 1));
+    assert_eq!(listed.members[0].nickname.as_deref(), Some("alice"));
+    client
+        .get_members_with_profile_refresh(100, 777)
+        .await
+        .expect("refresh");
+    let targets: Vec<String> = members
+        .protected()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        ["/rooms/100/members", "/rooms/100/members?profileUserId=777"]
+    );
+}
+
+#[tokio::test]
+async fn nickname_search_uses_canonical_query_encoding() {
+    let server = echoing(r#"{"complete":true,"truncated":false,"asOfSourceLogId":165595,"durableHeadSourceLogId":165595,"matches":[{"userId":8691114094424718810,"latestNickname":"카푸카푸","history":[{"previousDisplayName":"카푸치노","currentDisplayName":"카푸카푸","sourceLogId":165595,"createdAtMs":1778226335000}]}]}"#).await;
+    let client = server.client();
+    client
+        .search_nickname_history_exact(42, "7 days+live", NonZeroU32::new(5))
+        .await
+        .expect("search");
+    let found = client
+        .search_nickname_history_exact(42, " 카푸치노 ", NonZeroU32::new(50))
+        .await
+        .expect("search");
+    assert!(found.complete);
+    assert_eq!(found.matches[0].user_id, 8_691_114_094_424_718_810);
+    assert_eq!(
+        found.matches[0].history[0].previous_display_name,
+        "카푸치노"
+    );
+    let targets: Vec<String> = server
+        .protected()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "/rooms/42/nickname-history/search?limit=5&match=exact&name=7%20days%2Blive",
+            "/rooms/42/nickname-history/search?limit=50&match=exact&name=%EC%B9%B4%ED%91%B8%EC%B9%98%EB%85%B8",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn room_events_query_is_sorted_and_omits_unset_filters() {
+    let server = echoing("[]").await;
+    let client = server.client();
+    client
+        .get_room_events(&RoomEventsQuery {
+            chat_id: 42,
+            ..RoomEventsQuery::default()
+        })
+        .await
+        .expect("events");
+    client
+        .get_room_events(&RoomEventsQuery {
+            chat_id: 42,
+            user_id: Some(7),
+            event_type: Some("member_nickname_updated".to_owned()),
+            limit: NonZeroU32::new(10),
+            after: NonZeroU64::new(3),
+            before: None,
+            descending: true,
+        })
+        .await
+        .expect("events");
+    let targets: Vec<String> = server
+        .protected()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "/rooms/42/events",
+            "/rooms/42/events?after=3&eventType=member_nickname_updated&limit=10&order=desc&userId=7",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reply_status_reads_the_queried_request() {
+    let server = echoing(r#"{"requestId":"req-abc","state":"completed","updatedAtEpochMs":1711600000000,"detail":"delivered"}"#).await;
+    let snapshot = server
+        .client()
+        .get_reply_status("req-abc")
+        .await
+        .expect("status");
+    assert_eq!(snapshot.state, "completed");
+    assert_eq!(snapshot.updated_at_epoch_ms, 1_711_600_000_000);
+    assert_eq!(snapshot.detail.as_deref(), Some("delivered"));
+    assert_eq!(server.protected()[0].target, "/reply-status/req-abc");
+    let missing = constant(|| Reply::text(404, "not found")).await;
+    let error = missing
+        .client()
+        .get_reply_status("req-abc")
+        .await
+        .expect_err("404");
+    assert!(chain_text(&error).contains("404"), "{error}");
+}
+
+#[tokio::test]
+async fn error_messages_omit_the_request_query() {
+    let failing = constant(|| Reply::text(500, "boom")).await;
+    let error = failing
+        .client()
+        .search_nickname_history_exact(1, "secret-nickname", NonZeroU32::new(5))
+        .await
+        .expect_err("500");
+    let text = chain_text(&error);
+    assert!(!text.contains("secret-nickname"), "{text}");
+    assert!(
+        text.contains("/rooms/1/nickname-history/search returned 500: boom"),
+        "{text}"
+    );
+}
+
+pub(super) fn media_request(message_id: &str) -> MediaChunkRequest {
+    MediaChunkRequest {
+        message_id: message_id.to_owned(),
+        source_generation_id: 0,
+        raw_source_log_id: 18,
+        source_log_id: 19,
+        chat_id: "9223372036854775807".to_owned(),
+        chat_log_id: "9223372036854775806".to_owned(),
+        kind: "2".to_owned(),
+        media_index: 0,
+        offset: 0,
+        length: 512 * 1024,
+    }
+}
+
+#[tokio::test]
+async fn media_chunk_posts_a_signed_trimmed_request() {
+    let server = serve_protected(|turn| ready(success_for(&turn.request))).await;
+    let response = server
+        .client()
+        .fetch_media_chunk(&media_request("  message-1  "))
+        .await
+        .expect("chunk");
+    assert_eq!((response.total_length, response.media_count), (2, 1));
+    let request = &server.protected()[0];
+    assert_eq!(
+        (request.method.clone(), request.target.as_str()),
+        (Method::POST, "/media/chunk")
+    );
+    assert_eq!(request.header(&CONTENT_TYPE), Some("application/json"));
+    assert!(request.signed());
+    assert_eq!(
+        request.json(),
+        serde_json::to_value(media_request("message-1")).expect("request JSON")
+    );
+}
+
+#[tokio::test]
+async fn media_chunk_validation_precedes_transport() {
+    let server = echoing("{}").await;
+    let mut invalid = media_request("message-1");
+    invalid.chat_id = "01".to_owned();
+    let error = server
+        .client()
+        .fetch_media_chunk(&invalid)
+        .await
+        .expect_err("invalid");
+    assert!(
+        chain_text(&error).contains("chatId must be a canonical positive decimal"),
+        "{error}"
+    );
+    assert_eq!(server.requests().len(), 0);
+}

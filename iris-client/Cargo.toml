@@ -1,0 +1,46 @@
+[package]
+name = "iris-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "iris_client"
+path = "src/lib.rs"
+
+[features]
+test-support = []
+
+[dependencies]
+base64ct = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+httpdate = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+httputil = { workspace = true }
+iris-h3 = { workspace = true }
+jsonv = { workspace = true }
+aws-lc-rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

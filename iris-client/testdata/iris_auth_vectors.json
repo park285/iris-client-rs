@@ -1,0 +1,224 @@
+[
+  {
+    "name": "get-config-empty-body",
+    "secret": "secret",
+    "method": "GET",
+    "target": "/config",
+    "timestampMs": "1000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.9e3f156324d42f0ea4b6f4fce81d56fbd64a2143a3fdd60a130d9c90e5b4d688",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/config\n1000\n000102030405060708090a0b0c0d0e0f.9e3f156324d42f0ea4b6f4fce81d56fbd64a2143a3fdd60a130d9c90e5b4d688\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "519d23aca0cd1ea557984cd367ff518f4f9b662bf0d8cefc158d309fd98ed629"
+  },
+  {
+    "name": "post-reply-json-body",
+    "secret": "secret",
+    "method": "POST",
+    "target": "/reply?room=1",
+    "timestampMs": "1700000000000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.111fbcf81e7a450e85d0ee7b0ef15d7f7480d7d2aa735ae86074f3271f1f9bda",
+    "body": "{\"message\":\"hello\"}",
+    "bodySha256Hex": "9b2d43affbf49a367028df2e1414f84c0e099ac98c3d54a8a80157fd7771af25",
+    "canonicalRequest": "POST\n/reply?room=1\n1700000000000\n000102030405060708090a0b0c0d0e0f.111fbcf81e7a450e85d0ee7b0ef15d7f7480d7d2aa735ae86074f3271f1f9bda\n9b2d43affbf49a367028df2e1414f84c0e099ac98c3d54a8a80157fd7771af25",
+    "signature": "2625abbb8363e2223eff2e3aff8094641876a45e5e1f86fa78942a48cd22dfdc"
+  },
+  {
+    "name": "get-stats-query-body-hash",
+    "secret": "tok",
+    "method": "GET",
+    "path": "/rooms/42/stats",
+    "queryPairs": [
+      {
+        "key": "period",
+        "value": "7d"
+      },
+      {
+        "key": "limit",
+        "value": "5"
+      }
+    ],
+    "alternateQueryPairs": [
+      {
+        "key": "limit",
+        "value": "5"
+      },
+      {
+        "key": "period",
+        "value": "7d"
+      }
+    ],
+    "target": "/rooms/42/stats?limit=5&period=7d",
+    "timestampMs": "500",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.676b8bb84ce7267dd520deca4811c8f10a53e636352f06987f42fe425acedd80",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/rooms/42/stats?limit=5&period=7d\n500\n000102030405060708090a0b0c0d0e0f.676b8bb84ce7267dd520deca4811c8f10a53e636352f06987f42fe425acedd80\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "28195e55e85151193e672926bc9df7e7cda0e228ba98c97f32eb08f7b23064f8"
+  },
+  {
+    "name": "post-reply-unicode-body",
+    "secret": "secret",
+    "method": "POST",
+    "target": "/reply?room=42",
+    "timestampMs": "2000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.d940de37557c1da7e13ef6d107b0387a008d97e9be5a4a14f25415c92c97515f",
+    "body": "{\"message\":\"안녕하세요\"}",
+    "bodySha256Hex": "66d6525b6b86c1b30a1670f3c83a8b096eb31f8e06249d54d172b65572f42ff5",
+    "canonicalRequest": "POST\n/reply?room=42\n2000\n000102030405060708090a0b0c0d0e0f.d940de37557c1da7e13ef6d107b0387a008d97e9be5a4a14f25415c92c97515f\n66d6525b6b86c1b30a1670f3c83a8b096eb31f8e06249d54d172b65572f42ff5",
+    "signature": "3db586edfe3b196bd09f8b75971b53495dbd308d7432670065efec0da940bb7a"
+  },
+  {
+    "name": "get-percent-encoded-path",
+    "secret": "tok",
+    "method": "GET",
+    "target": "/rooms/42/stats%2Fdetail?key=val",
+    "timestampMs": "3000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.424b04d2e91ff217c8f7df351d2615e1d63da512ac88fcfb6fd956a7b5c48e4a",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/rooms/42/stats%2Fdetail?key=val\n3000\n000102030405060708090a0b0c0d0e0f.424b04d2e91ff217c8f7df351d2615e1d63da512ac88fcfb6fd956a7b5c48e4a\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "56439f077d7619959c4eee9d5c1f8381f521a12b2affa1438755dbe2571cd6dd"
+  },
+  {
+    "name": "get-repeated-query-key-rejected",
+    "secret": "secret",
+    "method": "GET",
+    "target": "/query?a=1&a=3&b=2",
+    "timestampMs": "4000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.45994b77b6c9a0626a1b7233b03901f1e6a4d553c21098e3acfdadc666e8e5b3",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/query?a=1&a=3&b=2\n4000\n000102030405060708090a0b0c0d0e0f.45994b77b6c9a0626a1b7233b03901f1e6a4d553c21098e3acfdadc666e8e5b3\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "369a57be721ffaf1961a00016652819ed814840080131062cc80e06b03b934ae",
+    "expectedStatus": 400
+  },
+  {
+    "name": "get-encoded-query-components",
+    "secret": "secret",
+    "method": "GET",
+    "target": "/query?room%20name=%ED%95%9C%EA%B8%80%20%EC%B1%84%ED%8C%85&symbols=a%26b%3Dc%25",
+    "timestampMs": "6000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.bf7b122356c96e67375324d245ba25d3b462968d9aa815c0f8ad0f3e58d9b6b7",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/query?room%20name=%ED%95%9C%EA%B8%80%20%EC%B1%84%ED%8C%85&symbols=a%26b%3Dc%25\n6000\n000102030405060708090a0b0c0d0e0f.bf7b122356c96e67375324d245ba25d3b462968d9aa815c0f8ad0f3e58d9b6b7\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "511a24be43f9c0e25885a7f5ecda9cea6d7126151c79da70fac896d24ba9f150"
+  },
+  {
+    "name": "get-plus-query-param",
+    "secret": "secret",
+    "method": "GET",
+    "path": "/query",
+    "queryPairs": [
+      {
+        "key": "term",
+        "value": "a+b"
+      }
+    ],
+    "target": "/query?term=a%2Bb",
+    "timestampMs": "6000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.7ee8e2ebed85b1921f8d7f677d89a858cde8fbce6085fe8066aec0c2913f0cd6",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/query?term=a%2Bb\n6000\n000102030405060708090a0b0c0d0e0f.7ee8e2ebed85b1921f8d7f677d89a858cde8fbce6085fe8066aec0c2913f0cd6\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "04bef8430bd5ee2b3ae8b5442b7fb59664dd10be084ba8a1a3930f111bcd477f"
+  },
+  {
+    "name": "get-valueless-query-flag",
+    "secret": "secret",
+    "method": "GET",
+    "path": "/query",
+    "queryPairs": [
+      {
+        "key": "flag",
+        "value": null
+      }
+    ],
+    "target": "/query?flag",
+    "timestampMs": "7000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.912daa771c919527a06b686d5ab1e3ed5219fa01487c6e8cfc4417a87ecb9d18",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/query?flag\n7000\n000102030405060708090a0b0c0d0e0f.912daa771c919527a06b686d5ab1e3ed5219fa01487c6e8cfc4417a87ecb9d18\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "fc23b82d6e8c80c94bd530b1d2b28994ed0d307116cda5e10082ea3648e97176"
+  },
+  {
+    "name": "get-empty-query-flag",
+    "secret": "secret",
+    "method": "GET",
+    "path": "/query",
+    "queryPairs": [
+      {
+        "key": "flag",
+        "value": ""
+      }
+    ],
+    "target": "/query?flag=",
+    "timestampMs": "7001",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.ff144ed3df2a241edf369127d220fe2826e7612bb5df9e0c8da39bde8ba90d46",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "GET\n/query?flag=\n7001\n000102030405060708090a0b0c0d0e0f.ff144ed3df2a241edf369127d220fe2826e7612bb5df9e0c8da39bde8ba90d46\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "1e1b67c45b1a26fa51a7be2877fc937ce56ce68fa17351731da373530f0db99c"
+  },
+  {
+    "name": "post-lowercase-method-normalization",
+    "secret": "secret",
+    "method": "post",
+    "target": "/reply",
+    "timestampMs": "5000",
+    "epoch": "000102030405060708090a0b0c0d0e0f",
+    "nonce": "000102030405060708090a0b0c0d0e0f.8cdca871a2a87ed454bac1e36591dc113228f18cd3c640babd10f25f4c3d2c11",
+    "body": "{\"data\":\"test\"}",
+    "bodySha256Hex": "476b9a271bf3fffee4c1eeaf353719f4a5437ccd4decc0a9a176dff6baf700f9",
+    "canonicalRequest": "POST\n/reply\n5000\n000102030405060708090a0b0c0d0e0f.8cdca871a2a87ed454bac1e36591dc113228f18cd3c640babd10f25f4c3d2c11\n476b9a271bf3fffee4c1eeaf353719f4a5437ccd4decc0a9a176dff6baf700f9",
+    "signature": "59fce1b45bc0d0f7458c5a456dafaac18da3237f43eae5201c549ec5eedc156b"
+  },
+  {
+    "name": "post-webhook-iris-empty-body",
+    "secret": "webhook-secret",
+    "method": "POST",
+    "target": "/webhook/iris",
+    "timestampMs": "9000",
+    "nonce": "webhook-empty-n1",
+    "body": "",
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalRequest": "POST\n/webhook/iris\n9000\nwebhook-empty-n1\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signature": "4d9064ad605565bc3c46acafc54fad1220e457932a53fef231d96831bcf67784"
+  },
+  {
+    "name": "post-webhook-iris-unicode-body",
+    "secret": "webhook-secret",
+    "method": "POST",
+    "target": "/webhook/iris",
+    "timestampMs": "9001",
+    "nonce": "webhook-unicode-n1",
+    "body": "{\"room\":\"한글방\",\"sender\":\"홍길동\",\"userId\":\"user-한\",\"text\":\"안녕 👋 café\"}",
+    "bodySha256Hex": "2b99bca3466d76914ec8def150bf05f6df0a00c8b76159d792ff07981dc5d84c",
+    "canonicalRequest": "POST\n/webhook/iris\n9001\nwebhook-unicode-n1\n2b99bca3466d76914ec8def150bf05f6df0a00c8b76159d792ff07981dc5d84c",
+    "signature": "47cfd10d741212405e026d6aa82db44279ec18fcb5c7bee7234310b1f2d20687"
+  },
+  {
+    "name": "post-webhook-iris-event-payload-object",
+    "secret": "webhook-secret",
+    "method": "POST",
+    "target": "/webhook/iris",
+    "timestampMs": "9002",
+    "nonce": "webhook-event-payload-n1",
+    "body": "{\"room\":\"events\",\"sender\":\"system\",\"userId\":\"user-1\",\"text\":\"\",\"type\":\"member_nickname_updated\",\"eventPayload\":{\"event\":\"member_nickname_updated\",\"after\":\"네오\",\"nested\":{\"count\":2}}}",
+    "bodySha256Hex": "b3c2f1dc237c0252322c38dbeb11f522efa25dce516aec676afa8ab5f5e613b4",
+    "canonicalRequest": "POST\n/webhook/iris\n9002\nwebhook-event-payload-n1\nb3c2f1dc237c0252322c38dbeb11f522efa25dce516aec676afa8ab5f5e613b4",
+    "signature": "9630531eba4dd760a03f5995d1a741fc72a1ffde90bce57958745f89066cee8e"
+  }
+]

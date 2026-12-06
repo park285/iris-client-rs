@@ -1,0 +1,370 @@
+use std::future::ready;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::peer::{authority, serve_h3};
+use super::support::{EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Reply, Server, TOKEN, Turn, success_for};
+use crate::client::{Client, SendOptions};
+use crate::error::{Sentinel, chain_text};
+use crate::transport::{DialGuard, GuardError, GuardFuture};
+
+#[derive(Clone, Default)]
+struct Recording {
+    seen: Arc<Mutex<Vec<IpAddr>>>,
+    deny: bool,
+}
+
+impl Recording {
+    fn denying() -> Self {
+        Self {
+            deny: true,
+            ..Self::default()
+        }
+    }
+
+    fn seen(&self) -> Vec<IpAddr> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl DialGuard for Recording {
+    fn check(&self, address: IpAddr) -> GuardFuture<'_> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(address);
+        let outcome: Result<(), GuardError> = if !self.deny && address.is_loopback() {
+            Ok(())
+        } else {
+            Err("blocked".into())
+        };
+        Box::pin(ready(outcome))
+    }
+}
+
+struct Stalled;
+
+impl DialGuard for Stalled {
+    fn check(&self, _: IpAddr) -> GuardFuture<'_> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_guard_past_the_deadline_is_classified_like_go() {
+    let ca = authority();
+    let client = Client::builder()
+        .base_url("https://localhost:443")
+        .bot_token(TOKEN)
+        .h3_ca_cert_file(&ca.ca_file)
+        .timeout(Duration::from_millis(300))
+        .h3_dial_guard(Stalled)
+        .build()
+        .expect("client");
+    let ping = client.ping().await.expect_err("ping deadline");
+    assert!(ping.is_transport() && !ping.is_not_sent(), "{ping}");
+    let options = SendOptions {
+        client_request_id: Some("chatbotgo:log-43:reply-v1".to_owned()),
+        ..SendOptions::default()
+    };
+    let reply = client
+        .send_message("room-a", "hello", &options)
+        .await
+        .expect_err("reply deadline");
+    assert!(reply.is_not_sent() && !reply.is_transport(), "{reply}");
+}
+
+#[derive(Default)]
+struct FirstDialOnly(AtomicBool);
+
+impl DialGuard for FirstDialOnly {
+    fn check(&self, address: IpAddr) -> GuardFuture<'_> {
+        if self.0.swap(true, Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        let outcome: Result<(), GuardError> = if address.is_loopback() {
+            Ok(())
+        } else {
+            Err("blocked".into())
+        };
+        Box::pin(ready(outcome))
+    }
+}
+
+#[tokio::test]
+async fn a_redial_past_a_stalled_guard_with_a_cached_epoch_is_an_unknown_outcome() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            success_for(&turn.request)
+        })
+    });
+    let client = server
+        .builder()
+        .timeout(Duration::from_secs(2))
+        .h3_dial_guard(FirstDialOnly::default())
+        .build()
+        .expect("client");
+    client
+        .get_rooms()
+        .await
+        .expect("first call caches the epoch");
+    server.close_connections();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let error = client.get_rooms().await.expect_err("guard stalls");
+    assert!(error.is_transport() && !error.is_not_sent(), "{error}");
+    assert_eq!((server.discoveries(), server.connections()), (1, 1));
+}
+
+fn ready_server() -> Server {
+    serve_h3(|_| ready(Reply::text(200, "ok")))
+}
+
+#[tokio::test]
+async fn ping_reaches_a_local_h3_server_through_the_guard() {
+    let server = ready_server();
+    let guard = Recording::default();
+    let client = server
+        .builder()
+        .h3_dial_guard(guard.clone())
+        .build()
+        .expect("client");
+    client.ping().await.expect("ping");
+    assert_eq!(guard.seen(), [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].target.as_str()),
+        ("GET", "/ready")
+    );
+    assert!(!requests[0].has_signing_headers());
+}
+
+fn rotating_h3(turn: &Turn) -> Reply {
+    if turn.request.is_discovery() {
+        return Reply::epoch(if turn.discovery == 1 {
+            EPOCH
+        } else {
+            NEXT_EPOCH
+        });
+    }
+    if turn.attempt == 1 {
+        return Reply::json(401, EPOCH_MISMATCH);
+    }
+    success_for(&turn.request)
+}
+
+#[tokio::test]
+async fn epoch_refresh_resigns_over_h3() {
+    let server = serve_h3(|turn| ready(rotating_h3(&turn)));
+    let options = SendOptions {
+        client_request_id: Some("h3-epoch-id".to_owned()),
+        ..SendOptions::default()
+    };
+    server
+        .client()
+        .send_message("room-a", "hello", &options)
+        .await
+        .expect("accepted");
+    assert_eq!((server.discoveries(), server.attempts()), (2, 2));
+    let protected = server.protected();
+    assert!(protected[0].signed_under("", EPOCH));
+    assert!(protected[1].signed_under("", NEXT_EPOCH));
+    for request in &protected {
+        assert_eq!(request.json()["clientRequestId"], "h3-epoch-id");
+    }
+}
+
+#[tokio::test]
+async fn guard_denial_is_not_sent_and_not_retried() {
+    let ca = authority();
+    let guard = Recording::denying();
+    let client = Client::builder()
+        .base_url("https://localhost:443")
+        .bot_token(TOKEN)
+        .h3_ca_cert_file(&ca.ca_file)
+        .h3_dial_guard(guard.clone())
+        .build()
+        .expect("client");
+    let options = SendOptions {
+        client_request_id: Some("chatbotgo:log-42:reply-v1".to_owned()),
+        ..SendOptions::default()
+    };
+    let error = client
+        .send_message("room-a", "hello", &options)
+        .await
+        .expect_err("denied");
+    assert!(
+        error.is_not_sent() && error.is(Sentinel::H3EgressDenied),
+        "{error}"
+    );
+    assert!(chain_text(&error).contains("blocked"), "{error}");
+    assert!(!error.is_transport() && !error.is_retryable(), "{error}");
+    let candidates: Vec<IpAddr> = iris_h3::resolve("localhost", 443, false)
+        .await
+        .expect("localhost")
+        .iter()
+        .map(SocketAddr::ip)
+        .collect();
+    assert_eq!(guard.seen(), candidates);
+}
+
+#[tokio::test]
+async fn a_guarded_lookup_failure_is_not_sent() {
+    let ca = authority();
+    let guard = Recording::default();
+    let client = Client::builder()
+        .base_url("https://iris.invalid:443")
+        .bot_token(TOKEN)
+        .h3_ca_cert_file(&ca.ca_file)
+        .h3_dial_guard(guard.clone())
+        .build()
+        .expect("client");
+    let error = client.get_rooms().await.expect_err("lookup");
+    assert!(
+        error.is_not_sent() && chain_text(&error).contains("resolve h3 dial addr"),
+        "{error}"
+    );
+    assert_eq!(guard.seen().len(), 0);
+}
+
+#[tokio::test]
+async fn unspecified_addresses_are_rejected_before_the_guard() {
+    let ca = authority();
+    for base in ["https://0.0.0.0:443", "https://[::]:443"] {
+        let guard = Recording::default();
+        let client = Client::builder()
+            .base_url(base)
+            .bot_token(TOKEN)
+            .h3_ca_cert_file(&ca.ca_file)
+            .h3_dial_guard(guard.clone())
+            .build()
+            .expect("client");
+        let error = client.get_rooms().await.expect_err("unspecified");
+        assert!(
+            error.is_not_sent() && error.is(Sentinel::H3EgressDenied),
+            "{error}"
+        );
+        assert_eq!(guard.seen().len(), 0, "{base}");
+    }
+}
+
+#[tokio::test]
+async fn stalled_h3_response_drain_is_time_bounded() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            Reply::json(
+                200,
+                r#"{"requestId":"r1","state":"queued","updatedAtEpochMs":1}"#,
+            )
+            .stalled()
+        })
+    });
+    let started = Instant::now();
+    let error = server
+        .client()
+        .get_reply_status("r1")
+        .await
+        .expect_err("drain timeout");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.is(Sentinel::ResponseDrainTimeout) && error.is_transport(),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn connection_is_reused_until_close_and_refused_after() {
+    let server = ready_server();
+    let client = server.client();
+    client.ping().await.expect("first ping");
+    client.ping().await.expect("second ping");
+    assert_eq!(server.connections(), 1);
+    client.close().await;
+    let error = client.ping().await.expect_err("ping after close");
+    assert!(error.is_transport() && !error.is_not_sent(), "{error}");
+    let reply = client
+        .send_message("room-a", "hello", &SendOptions::default())
+        .await
+        .expect_err("reply after close");
+    assert!(reply.is_not_sent(), "{reply}");
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn a_reply_after_close_is_closed_and_not_retryable() {
+    let server = serve_h3(|turn: Turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            success_for(&turn.request)
+        })
+    });
+    let client = server.client();
+    let options = SendOptions {
+        client_request_id: Some("closed-client-reply".to_owned()),
+        ..SendOptions::default()
+    };
+    client
+        .send_message("room-a", "hello", &options)
+        .await
+        .expect("reply before close");
+    client.close().await;
+    let error = client
+        .send_message("room-a", "hello", &options)
+        .await
+        .expect_err("reply after close");
+    assert!(error.is_transport() && !error.is_not_sent(), "{error}");
+    assert!(error.is_closed() && !error.is_retryable(), "{error}");
+}
+
+#[tokio::test]
+async fn client_redials_after_the_peer_closes_the_connection() {
+    let server = ready_server();
+    let client = server.client();
+    client.ping().await.expect("first ping");
+    server.close_connections();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.ping().await.expect("ping after peer close");
+    assert_eq!(server.connections(), 2);
+}
+
+#[tokio::test]
+async fn request_after_goaway_redials_once() {
+    let server = ready_server();
+    server.go_away_after_each_request();
+    let client = server.client();
+    client.ping().await.expect("first ping");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.ping().await.expect("ping after GOAWAY");
+    assert_eq!((server.requests().len(), server.connections()), (2, 2));
+}
+
+#[tokio::test]
+async fn rejected_request_is_resent_once_on_a_fresh_connection() {
+    let server = serve_h3(|turn| {
+        ready(if turn.attempt == 1 {
+            Reply::Reject
+        } else {
+            Reply::text(200, "ok")
+        })
+    });
+    server.client().ping().await.expect("ping after rejection");
+    assert_eq!((server.requests().len(), server.connections()), (2, 2));
+    let refusing = serve_h3(|_| ready(Reply::Reject));
+    let error = refusing.client().ping().await.expect_err("rejected twice");
+    assert!(error.is_transport(), "{error}");
+    assert_eq!(refusing.requests().len(), 2);
+}

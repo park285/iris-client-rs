@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Comment ban scan
+        run: bash scripts/ci/verify-tools.sh scan
+
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          if [[ -z "${channel}" ]]; then
+            echo "rust-toolchain.toml channel not found" >&2
+            exit 1
+          fi
+          rustup toolchain install "${channel}" --component rustfmt --component clippy --profile minimal
+          rustup default "${channel}"
+
+      - name: Rust crates
+        run: make rust

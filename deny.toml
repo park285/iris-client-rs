@@ -1,0 +1,30 @@
+[graph]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "deny"
+wildcards = "allow"
+skip = [
+    { crate = "syn@2.0.119", reason = "x509-parser derives remain on syn 2 while the latest macro stack uses syn 3; remove when those chains converge" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/park285/shared-rs.git"]
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
