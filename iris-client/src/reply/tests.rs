@@ -44,13 +44,13 @@ fn admission_constants_match_iris_contract() {
 #[test]
 fn reissued_ids_append_bounded_generation_suffix() {
     assert_eq!(
-        reissued_client_request_id("chatbotgo:abc123", 1).expect("valid"),
-        "chatbotgo:abc123:r1"
+        reissued_client_request_id("chatbotrs:abc123", 1).expect("valid"),
+        "chatbotrs:abc123:r1"
     );
     assert_eq!(
-        reissued_client_request_id("chatbotgo:abc123", REPLY_REISSUE_MAX_GENERATIONS)
+        reissued_client_request_id("chatbotrs:abc123", REPLY_REISSUE_MAX_GENERATIONS)
             .expect("valid"),
-        "chatbotgo:abc123:r2"
+        "chatbotrs:abc123:r2"
     );
     assert_eq!(
         reissued_client_request_id(&"a".repeat(157), 1)
@@ -64,7 +64,7 @@ fn reissued_ids_append_bounded_generation_suffix() {
 fn reissued_ids_reject_out_of_range_generations() {
     for generation in [0, REPLY_REISSUE_MAX_GENERATIONS + 1] {
         assert!(matches!(
-            reissued_client_request_id("chatbotgo:abc123", generation),
+            reissued_client_request_id("chatbotrs:abc123", generation),
             Err(ReissueError::GenerationOutOfRange { .. })
         ));
     }
@@ -77,13 +77,13 @@ fn reissued_ids_reject_invalid_bases() {
         Err(ReissueError::EmptyBase)
     ));
     assert!(matches!(
-        reissued_client_request_id("chatbotgo:abc123:r1", 2),
+        reissued_client_request_id("chatbotrs:abc123:r1", 2),
         Err(ReissueError::BaseAlreadyReissued { .. })
     ));
     for base in [
         "a".repeat(158),
         "a".repeat(159),
-        "chatbotgo:abc 123".to_owned(),
+        "chatbotrs:abc 123".to_owned(),
     ] {
         assert!(matches!(
             reissued_client_request_id(&base, 1),
@@ -154,7 +154,7 @@ fn room_not_joined_requires_failed_state_and_exact_reason() {
     )));
 }
 
-const BASE: &str = "chatbotgo:abc123";
+const BASE: &str = "chatbotrs:abc123";
 const CONFLICT: &str = "conflict";
 
 type Outcome = Result<u32, &'static str>;
@@ -258,7 +258,7 @@ async fn other_errors_stop_at_their_generation() {
 async fn a_base_that_cannot_be_reissued_keeps_the_conflict() {
     let sends = Sends::new(vec![Err(CONFLICT)]);
     let outcome = send_with_reissue(
-        "chatbotgo:abc123:r1",
+        "chatbotrs:abc123:r1",
         reissued_client_request_id,
         is_conflict,
         |id, generation| sends.send(id, generation),
@@ -267,7 +267,7 @@ async fn a_base_that_cannot_be_reissued_keeps_the_conflict() {
     let failure = outcome.expect_err("underivable");
     assert_eq!(
         failure.to_string(),
-        "iris: derive reissued clientRequestId generation=1: iris: reply reissue base already carries a reissue suffix: base=\"chatbotgo:abc123:r1\""
+        "iris: derive reissued clientRequestId generation=1: iris: reply reissue base already carries a reissue suffix: base=\"chatbotrs:abc123:r1\""
     );
     assert!(matches!(
         failure,

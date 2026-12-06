@@ -12,7 +12,7 @@ use crate::error::{
 };
 use crate::types::ReplyAcceptedResponse;
 
-const CLIENT_REQUEST_ID: &str = "chatbotgo:log-42:reply-v1";
+const CLIENT_REQUEST_ID: &str = "chatbotrs:log-42:reply-v1";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\npayload";
 
 fn keyed() -> SendOptions {

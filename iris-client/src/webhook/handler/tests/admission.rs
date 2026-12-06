@@ -175,7 +175,7 @@ async fn event_and_observer_payloads_are_preserved() {
             Some(payload)
         );
     }
-    let observer = r#"{"route":"chatbotgo-observer","messageId":"msg-observer-type-only-1","text":"","room":"room-a","sender":"iris-system","userId":"user-1","type":"0","origin":"MSG"}"#;
+    let observer = r#"{"route":"chatbotrs-observer","messageId":"msg-observer-type-only-1","text":"","room":"room-a","sender":"iris-system","userId":"user-1","type":"0","origin":"MSG"}"#;
     let fixture = Fixture::new();
     assert_eq!(
         fixture
@@ -190,7 +190,7 @@ async fn event_and_observer_payloads_are_preserved() {
             message.json.route.as_str(),
             message.json.message_type.as_str()
         ),
-        ("", "chatbotgo-observer", "0")
+        ("", "chatbotrs-observer", "0")
     );
 }
 
