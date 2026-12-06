@@ -2,6 +2,8 @@
 
 ## 미출시
 
+- **스택 CI Python 런타임 계약 복구:** `.python-version`(3.15.2), `.github/actions/python-runtime`, `scripts/ci/python-runner.sh`·`python-runtime.sh`를 추가하고 `Makefile`과 `.github/workflows/ci.yml`이 고정된 Python 런타임을 사용하도록 연결했습니다. Fallback delta: none.
+
 ## v0.1.2 - 2026-12-06
 
 - `TransportError`의 재시도 분류에서 비재시도 센티널을 제외함(`#1`).
