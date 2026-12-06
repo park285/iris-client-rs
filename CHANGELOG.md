@@ -2,6 +2,11 @@
 
 ## 미출시
 
+## v0.1.2 - 2026-12-06
+
+- `TransportError`의 재시도 분류에서 비재시도 센티널을 제외함(`#1`).
+- 내부 의존 크레이트(`iris-shared-httputil`, `iris-shared-h3`, `iris-shared-jsonv`)를 `0.1.2`로 갱신함.
+
 ## v0.1.1 - 2026-12-06
 
 - `crates.io` 설치 안내에 맞춰 `README.md`를 윤문하고 `Cargo.toml`의 `description`을 정정함.
