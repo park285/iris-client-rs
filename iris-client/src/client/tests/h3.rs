@@ -69,7 +69,7 @@ async fn a_guard_past_the_deadline_is_classified_like_go() {
     let ping = client.ping().await.expect_err("ping deadline");
     assert!(ping.is_transport() && !ping.is_not_sent(), "{ping}");
     let options = SendOptions {
-        client_request_id: Some("chatbotgo:log-43:reply-v1".to_owned()),
+        client_request_id: Some("chatbotrs:log-43:reply-v1".to_owned()),
         ..SendOptions::default()
     };
     let reply = client
@@ -193,7 +193,7 @@ async fn guard_denial_is_not_sent_and_not_retried() {
         .build()
         .expect("client");
     let options = SendOptions {
-        client_request_id: Some("chatbotgo:log-42:reply-v1".to_owned()),
+        client_request_id: Some("chatbotrs:log-42:reply-v1".to_owned()),
         ..SendOptions::default()
     };
     let error = client

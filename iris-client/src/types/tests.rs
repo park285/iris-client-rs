@@ -31,8 +31,8 @@ fn reply_request_json_keeps_field_order_and_omits_empty_options() {
             r#"{"type":"text","room":"room-a","data":"hello"}"#,
         ),
         (
-            text_request(Some("chatbotgo:log-42:reply-v1"), None),
-            r#"{"clientRequestId":"chatbotgo:log-42:reply-v1","type":"text","room":"room-a","data":"hello"}"#,
+            text_request(Some("chatbotrs:log-42:reply-v1"), None),
+            r#"{"clientRequestId":"chatbotrs:log-42:reply-v1","type":"text","room":"room-a","data":"hello"}"#,
         ),
         (
             text_request(None, Some("12345")),
@@ -75,7 +75,7 @@ fn reply_request_json_encodes_numeric_and_text_mentions() {
 #[test]
 fn media_metadata_json_keeps_manifest_shape() {
     let empty = MediaMetadata {
-        client_request_id: Some("chatbotgo:log-42:image-v1"),
+        client_request_id: Some("chatbotrs:log-42:image-v1"),
         kind: "image",
         room: "room-a",
         thread_id: None,
@@ -84,7 +84,7 @@ fn media_metadata_json_keeps_manifest_shape() {
     };
     assert_eq!(
         serde_json::to_string(&empty).expect("encode"),
-        r#"{"clientRequestId":"chatbotgo:log-42:image-v1","type":"image","room":"room-a","images":[]}"#
+        r#"{"clientRequestId":"chatbotrs:log-42:image-v1","type":"image","room":"room-a","images":[]}"#
     );
     let multiple = MediaMetadata {
         client_request_id: None,

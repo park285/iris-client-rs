@@ -32,7 +32,7 @@ fn last(server: &Server) -> Recorded {
 async fn text_reply_carries_thread_id_and_mentions() {
     let server = accepting().await;
     let client = server.client();
-    let mut with_mentions = options(Some("chatbotgo:log-42:reply-v1"), Some("12345"));
+    let mut with_mentions = options(Some("chatbotrs:log-42:reply-v1"), Some("12345"));
     with_mentions.mentions = vec![ReplyMention {
         user_id: MentionUserId::Number(123_456_789),
         nickname: "홍길동".to_owned(),
@@ -45,7 +45,7 @@ async fn text_reply_carries_thread_id_and_mentions() {
     assert_eq!(
         last(&server).json(),
         json!({
-            "clientRequestId": "chatbotgo:log-42:reply-v1",
+            "clientRequestId": "chatbotrs:log-42:reply-v1",
             "type": "text",
             "room": "room-a",
             "data": "@홍길동 hello",
@@ -58,7 +58,7 @@ async fn text_reply_carries_thread_id_and_mentions() {
 #[tokio::test]
 async fn rich_text_keeps_exact_64_bit_mention_ids() {
     let server = accepting().await;
-    let mut rich = options(Some("chatbotgo:log-42:richtext-v1"), Some("12345"));
+    let mut rich = options(Some("chatbotrs:log-42:richtext-v1"), Some("12345"));
     rich.mentions = vec![ReplyMention {
         user_id: MentionUserId::Number(9_007_199_254_740_993),
         nickname: "홍길동".to_owned(),
@@ -195,7 +195,7 @@ async fn single_image_is_sent_as_known_length_multipart() {
         .send_image(
             "room-b",
             payload.clone(),
-            &options(Some("chatbotgo:log-42:image-v1"), None),
+            &options(Some("chatbotrs:log-42:image-v1"), None),
         )
         .await
         .expect("accepted");
@@ -217,7 +217,7 @@ async fn single_image_is_sent_as_known_length_multipart() {
         (
             Some("image"),
             Some("room-b"),
-            Some("chatbotgo:log-42:image-v1")
+            Some("chatbotrs:log-42:image-v1")
         )
     );
     assert_eq!(metadata["images"][0]["byteLength"], json!(payload.len()));
