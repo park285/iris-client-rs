@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http::{HeaderMap, HeaderValue, Version};
+use http::{HeaderMap, HeaderValue};
 
 use super::{
     SignatureVersion, has_signature_headers, message_id_header, request_authority,
@@ -78,13 +78,17 @@ fn message_id_header_requires_one_canonical_value() {
 }
 
 #[test]
-fn signature_headers_are_detected_by_non_empty_first_value() {
+fn signature_headers_inspect_all_header_values() {
     assert!(!has_signature_headers(&HeaderMap::new()));
     assert!(!has_signature_headers(&headers(&IRIS_NONCE, &[b""])));
     assert!(has_signature_headers(&headers(&IRIS_NONCE, &[b"n"])));
     assert!(has_signature_headers(&headers(
         &IRIS_SIGNATURE_VERSION,
         &[b"v9"]
+    )));
+    assert!(has_signature_headers(&headers(
+        &IRIS_SIGNATURE_VERSION,
+        &[b"", b"v9"]
     )));
     assert!(!has_signature_headers(&headers(&IRIS_MESSAGE_ID, &[b"id"])));
 }
@@ -106,17 +110,16 @@ fn signed_headers_and_host_must_not_repeat() {
     let two_hosts = headers(&http::header::HOST, &[b"bot.test", b"evil.test"]);
     assert_eq!(
         [
-            request_authority(&origin_form, Version::HTTP_11, &one_host),
-            request_authority(&origin_form, Version::HTTP_11, &two_hosts),
-            request_authority(&absolute, Version::HTTP_11, &two_hosts),
-            request_authority(&absolute, Version::HTTP_3, &two_hosts),
+            request_authority(&origin_form, &one_host),
+            request_authority(&origin_form, &two_hosts),
+            request_authority(&absolute, &two_hosts),
         ],
-        [Some("bot.test"), None, None, None]
+        [Some("bot.test"), None, None]
     );
 }
 
 #[test]
-fn authority_and_host_must_agree_above_http_1() {
+fn authority_and_host_must_agree_across_all_http_versions() {
     let authority: http::Uri = "https://iris.test/webhook".parse().expect("uri");
     let host = |value: &'static [u8]| headers(&http::header::HOST, &[value]);
     let (other, same, cased, empty) = (
@@ -127,18 +130,14 @@ fn authority_and_host_must_agree_above_http_1() {
     );
     assert_eq!(
         [
-            request_authority(&authority, Version::HTTP_3, &other),
-            request_authority(&authority, Version::HTTP_2, &other),
-            request_authority(&authority, Version::HTTP_3, &same),
-            request_authority(&authority, Version::HTTP_3, &cased),
-            request_authority(&authority, Version::HTTP_3, &HeaderMap::new()),
-            request_authority(&authority, Version::HTTP_3, &empty),
-            request_authority(&authority, Version::HTTP_11, &other),
+            request_authority(&authority, &other),
+            request_authority(&authority, &same),
+            request_authority(&authority, &cased),
+            request_authority(&authority, &HeaderMap::new()),
+            request_authority(&authority, &empty),
         ],
         [
             None,
-            None,
-            Some("iris.test"),
             Some("iris.test"),
             Some("iris.test"),
             Some("iris.test"),

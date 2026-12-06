@@ -81,7 +81,7 @@ fn request_json_embeds_event_payload_and_mentions() {
         message_type: "member_nickname_updated".to_owned(),
         event_payload: Some(
             EventPayload::from_json(
-                r#"{"previousDisplayName":"alice","currentDisplayName":"alice2"}"#.to_owned(),
+                r#"{"previousDisplayName":"alice","currentDisplayName":"alice2"}"#,
             )
             .expect("payload"),
         ),
@@ -263,7 +263,7 @@ fn message_json_trims_identity_fields_without_thread_fallback() {
             at: vec![4],
             len: 4,
         }],
-        event_payload: Some(EventPayload::from_json(r#"{"a":1}"#.to_owned()).expect("payload")),
+        event_payload: Some(EventPayload::from_json(r#"{"a":1}"#).expect("payload")),
         ..request("m", "!누구 @카푸치노")
     };
     let json = build_message_json(value);
@@ -295,9 +295,9 @@ fn message_json_trims_unicode_space_and_keeps_inner_text() {
 #[test]
 fn event_payload_rejects_json_the_webhook_decoder_rejects() {
     for raw in [r#"{"a":1,"a":2}"#, r#"{"a":"\ud800"}"#, "[1,]"] {
-        assert!(EventPayload::from_json(raw.to_owned()).is_err(), "{raw}");
+        assert!(EventPayload::from_json(raw).is_err(), "{raw}");
     }
-    let accepted = EventPayload::from_json(r#" {"a":[1,{"b":null}]} "#.to_owned());
+    let accepted = EventPayload::from_json(r#" {"a":[1,{"b":null}]} "#);
     assert_eq!(
         accepted.as_ref().map(EventPayload::get).ok(),
         Some(r#"{"a":[1,{"b":null}]}"#)

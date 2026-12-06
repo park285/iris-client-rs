@@ -6,13 +6,14 @@ use http_body_util::Full;
 
 use super::super::SignatureVersionDiagnostics;
 use super::{
-    Fixture, VALID_BODY, VALID_ID, body_with_message_id, client_request, now_ms, server_request,
-    signed, signed_at, with_header,
+    Fixture, TOKEN, VALID_BODY, VALID_ID, body_with_message_id, client_request, now_ms,
+    server_request, signed, signed_at, with_header,
 };
 use crate::hmac::{
     EMPTY_BODY_SHA256_HEX, IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_SIGNATURE,
     IRIS_SIGNATURE_VERSION,
 };
+use crate::webhooksign::sign_with;
 
 #[tokio::test]
 async fn signature_v3_binds_authority_and_single_version() {
@@ -29,6 +30,25 @@ async fn signature_v3_binds_authority_and_single_version() {
         "other.example",
     );
     assert_eq!(fixture.status(moved).await, StatusCode::UNAUTHORIZED);
+    let mut http1_moved = client_request(VALID_BODY, VALID_ID);
+    sign_with(
+        &mut http1_moved,
+        TOKEN,
+        &now_ms().to_string(),
+        "http1-moved",
+    )
+    .expect("sign");
+    let (mut parts, body) = http1_moved.into_parts();
+    parts.version = http::Version::HTTP_11;
+    parts
+        .headers
+        .insert(header::HOST, HeaderValue::from_static("other.example"));
+    assert_eq!(
+        fixture
+            .status(Request::from_parts(parts, Full::new(body)))
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
     let mut ambiguous = signed(VALID_BODY, VALID_ID, "nonce-ambiguous");
     ambiguous
         .headers_mut()

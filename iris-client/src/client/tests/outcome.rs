@@ -4,25 +4,23 @@ use bytes::Bytes;
 use http::header::RETRY_AFTER;
 
 use super::support::{ACCEPTED, Answer, Reply, Server, Turn, serve_protected};
-use crate::client::{ReplyFile, SendOptions};
 use crate::error::{
     Error, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, chain_text,
+    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, chain_text,
 };
-use crate::types::ReplyAcceptedResponse;
+use crate::types::{
+    FileOptions, ImageOptions, ReplyAcceptedResponse, ReplyFile, ReplyMeta, TextOptions,
+};
 
 const CLIENT_REQUEST_ID: &str = "chatbotrs:log-42:reply-v1";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\npayload";
 
-fn keyed() -> SendOptions {
-    SendOptions {
-        client_request_id: Some(CLIENT_REQUEST_ID.to_owned()),
-        ..SendOptions::default()
-    }
+fn keyed() -> TextOptions {
+    TextOptions::new().with_client_request_id(CLIENT_REQUEST_ID)
 }
 
-async fn send(server: &Server, options: &SendOptions) -> Result<ReplyAcceptedResponse, Error> {
+async fn send(server: &Server, options: &TextOptions) -> Result<ReplyAcceptedResponse, Error> {
     server
         .client()
         .send_message("room-a", "hello", options)
@@ -52,7 +50,7 @@ async fn rate_limited_reply_is_sent_once_and_keeps_retry_after() {
     assert!(error.is_rate_limited() && error.is_retryable(), "{error}");
     let failure = error.http_error().expect("http error");
     assert_eq!(
-        (failure.status, failure.retry_after),
+        (failure.status(), failure.retry_after()),
         (429, Some(Duration::from_secs(2)))
     );
     assert_eq!(server.attempts(), 1);
@@ -72,7 +70,7 @@ async fn server_errors_are_classified_without_resending() {
 async fn non_success_statuses_are_errors() {
     for status in [300, 304] {
         let server = serve_protected(move |_| async move { Reply::text(status, "") }).await;
-        assert!(send(&server, &SendOptions::default()).await.is_err());
+        assert!(send(&server, &TextOptions::default()).await.is_err());
     }
 }
 
@@ -83,7 +81,7 @@ async fn transport_failure_is_retryable_only_with_client_request_id() {
     assert!(error.is_transport() && error.is_retryable(), "{error}");
     assert_eq!(keyed_server.attempts(), 1);
     let bare_server = first_attempt_aborts(accepted).await;
-    let error = send(&bare_server, &SendOptions::default())
+    let error = send(&bare_server, &TextOptions::default())
         .await
         .expect_err("aborted");
     assert!(error.is_transport() && !error.is_retryable(), "{error}");
@@ -96,11 +94,16 @@ async fn file_replies_are_sent_once() {
         "payload.bin",
         "application/octet-stream",
         Bytes::from_static(b"payload"),
-    );
+    )
+    .expect("file");
     let server = first_attempt_aborts(accepted).await;
     let error = server
         .client()
-        .send_file("room-a", &file, &keyed())
+        .send_file(
+            "room-a",
+            &file,
+            &FileOptions::new().with_client_request_id(CLIENT_REQUEST_ID),
+        )
         .await
         .expect_err("aborted");
     assert!(error.is_transport() && error.is_retryable(), "{error}");
@@ -118,23 +121,25 @@ async fn idempotent_reads_are_retryable_transport_failures() {
 async fn error_responses_carry_operation_context() {
     let server = serve_protected(|_| async { Reply::text(500, "boom") }).await;
     let client = server.client();
-    let options = SendOptions::default();
     let images = [Bytes::from_static(PNG), Bytes::from_static(PNG)];
     let cases = [
         (
-            client.send_message("room-a", "hello", &options).await.err(),
+            client
+                .send_message("room-a", "hello", &TextOptions::default())
+                .await
+                .err(),
             "send iris reply: post /reply: iris /reply returned 500: boom",
         ),
         (
             client
-                .send_image("room-a", Bytes::from_static(PNG), &options)
+                .send_image("room-a", Bytes::from_static(PNG), &ImageOptions::default())
                 .await
                 .err(),
             "send iris image: post /reply: iris /reply returned 500: boom",
         ),
         (
             client
-                .send_multiple_images("room-a", &images, &options)
+                .send_multiple_images("room-a", &images, &ReplyMeta::default())
                 .await
                 .err(),
             "send iris multiple images: post /reply: iris /reply returned 500: boom",
@@ -196,7 +201,7 @@ async fn admission_conflicts_keep_their_code() {
         let error = send(&server, &keyed()).await.expect_err("conflict");
         assert_eq!(error.http_error_code(), Some(code));
         assert!(!error.is_transport(), "{error}");
-        assert_eq!(error.http_error().map(|failure| failure.status), Some(409));
+        assert_eq!(error.http_error().map(HttpError::status), Some(409));
         assert_eq!(server.attempts(), 1);
     }
 }

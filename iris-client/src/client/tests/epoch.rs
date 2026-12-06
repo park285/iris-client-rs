@@ -13,10 +13,13 @@ use super::support::{
     Answer, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, TurnAnswer, serve,
     success_for,
 };
-use crate::client::{Client, ReplyFile, SendOptions};
-use crate::error::{Error, Sentinel};
+use crate::client::Client;
+use crate::error::{Error, HttpError};
 use crate::hmac::IRIS_NONCE;
-use crate::types::{MediaChunkRequest, QueryRecentMessagesRequest};
+use crate::types::{
+    FileOptions, ImageOptions, MediaChunkRequest, MediaKind, QueryRecentMessagesRequest, ReplyFile,
+    ReplyMeta, TextOptions,
+};
 
 fn epoch_document() -> String {
     format!(r#"{{"epoch":"{EPOCH}"}}"#)
@@ -28,11 +31,8 @@ fn padded(length: usize) -> String {
     format!("{document}{padding}")
 }
 
-fn keyed(id: &str) -> SendOptions {
-    SendOptions {
-        client_request_id: Some(id.to_owned()),
-        ..SendOptions::default()
-    }
+fn keyed(id: &str) -> TextOptions {
+    TextOptions::new().with_client_request_id(id)
 }
 
 async fn discovering(answer: Answer) -> Server {
@@ -75,7 +75,7 @@ async fn bootstrap_caches_a_canonical_epoch() {
         let server = discovering(answer).await;
         let client = server.client();
         client
-            .send_message("room-a", "hello", &SendOptions::default())
+            .send_message("room-a", "hello", &TextOptions::default())
             .await
             .expect("valid epoch");
         client.get_rooms().await.expect("cached epoch");
@@ -90,7 +90,7 @@ async fn bootstrap_rejects_non_canonical_epoch_documents() {
         let server = discovering(answer).await;
         let error = server
             .client()
-            .send_message("room-a", "hello", &SendOptions::default())
+            .send_message("room-a", "hello", &TextOptions::default())
             .await
             .expect_err("invalid epoch");
         assert!(
@@ -130,25 +130,23 @@ const CALLS: [Call; 8] = [
 ];
 
 fn media_request() -> MediaChunkRequest {
-    MediaChunkRequest {
-        message_id: "message-1".to_owned(),
-        source_generation_id: 0,
-        raw_source_log_id: 18,
-        source_log_id: 19,
-        chat_id: "9223372036854775807".to_owned(),
-        chat_log_id: "9223372036854775806".to_owned(),
-        kind: "2".to_owned(),
-        media_index: 0,
-        offset: 0,
-        length: 512 * 1024,
-    }
+    MediaChunkRequest::builder()
+        .message_id("message-1")
+        .source_generation_id(0)
+        .raw_source_log_id(18)
+        .source_log_id(19)
+        .chat_id("9223372036854775807")
+        .chat_log_id("9223372036854775806")
+        .kind(MediaKind::Image)
+        .media_index(0)
+        .offset(0)
+        .length(512 * 1024)
+        .build()
+        .expect("media request")
 }
 
 async fn read(client: &Client, call: Call) -> Result<(), Error> {
-    let query = QueryRecentMessagesRequest {
-        chat_id: 42,
-        ..QueryRecentMessagesRequest::default()
-    };
+    let query = QueryRecentMessagesRequest::new(42);
     match call {
         Call::Query => client.query_recent_messages(&query).await.map(drop),
         Call::Media => client.fetch_media_chunk(&media_request()).await.map(drop),
@@ -157,20 +155,33 @@ async fn read(client: &Client, call: Call) -> Result<(), Error> {
 }
 
 async fn upload(client: &Client, call: Call) -> Result<(), Error> {
-    let first = Bytes::from_static(b"\x89PNGfirst");
-    let second = Bytes::from_static(b"\x89PNGsecond");
-    let file = ReplyFile::new("fixture.txt", "text/plain", Bytes::from_static(b"fixture"));
+    let first = Bytes::from_static(b"\x89PNG\r\n\x1a\nfirst");
+    let second = Bytes::from_static(b"\x89PNG\r\n\x1a\nsecond");
+    let file = ReplyFile::new("fixture.txt", "text/plain", Bytes::from_static(b"fixture"))
+        .expect("fixture file");
     match call {
         Call::Image => client
-            .send_image("room-a", first, &keyed("epoch-image-id"))
+            .send_image(
+                "room-a",
+                first,
+                &ImageOptions::new().with_client_request_id("epoch-image-id"),
+            )
             .await
             .map(drop),
         Call::Images => client
-            .send_multiple_images("room-a", &[first, second], &keyed("epoch-images-id"))
+            .send_multiple_images(
+                "room-a",
+                &[first, second],
+                &ReplyMeta::new().with_client_request_id("epoch-images-id"),
+            )
             .await
             .map(drop),
         _ => client
-            .send_file("room-a", &file, &keyed("epoch-file-id"))
+            .send_file(
+                "room-a",
+                &file,
+                &FileOptions::new().with_client_request_id("epoch-file-id"),
+            )
             .await
             .map(drop),
     }
@@ -180,7 +191,7 @@ async fn invoke(client: &Client, call: Call) -> Result<(), Error> {
     match call {
         Call::Rooms | Call::Query | Call::Media => read(client, call).await,
         Call::Text => client
-            .send_message("room-a", "hello", &SendOptions::default())
+            .send_message("room-a", "hello", &TextOptions::default())
             .await
             .map(drop),
         Call::KeyedText => client
@@ -372,7 +383,7 @@ async fn refresh_honors_the_original_deadline() {
         started.elapsed()
     );
     assert!(error.is_not_sent() && !error.is_transport(), "{error}");
-    assert!(error.is(Sentinel::DeadlineExceeded), "{error}");
+    assert!(error.is_deadline_exceeded(), "{error}");
     assert_eq!((server.discoveries(), server.attempts()), (2, 1));
 }
 
@@ -425,12 +436,13 @@ async fn an_unbounded_timeout_does_not_overflow_the_clock() {
     client.get_rooms().await.expect("rooms");
 }
 
-static BOOTSTRAP_FAILURES: [(Answer, bool); 7] = [
+static BOOTSTRAP_FAILURES: [(Answer, bool); 8] = [
     (|| Reply::json(503, "{}"), true),
     (|| Reply::json(429, "{}"), true),
     (|| Reply::Abort, true),
     (|| Reply::json(200, r#"{"epoch":"#).failing(), true),
     (|| Reply::json(401, "{}"), false),
+    (|| Reply::json(401, EPOCH_MISMATCH), false),
     (|| Reply::json(404, "{}"), false),
     (|| Reply::json(200, "{}"), false),
 ];
@@ -505,7 +517,7 @@ async fn repeated_mismatch_keeps_retry_classification() {
     .await;
     let client = server.client();
     let error = client
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("mismatch");
     assert_eq!((server.discoveries(), server.attempts()), (2, 2));
@@ -514,6 +526,6 @@ async fn repeated_mismatch_keeps_retry_classification() {
         !error.is_transport() && !error.is_permanent() && !error.is_auth_failed(),
         "{error}"
     );
-    assert_eq!(error.http_error().map(|failure| failure.status), Some(401));
+    assert_eq!(error.http_error().map(HttpError::status), Some(401));
     assert_eq!(error.http_error_code(), Some("AUTH_EPOCH_MISMATCH"));
 }

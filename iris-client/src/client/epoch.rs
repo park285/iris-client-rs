@@ -5,9 +5,11 @@ use httputil::ReadError;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use super::exchange::{bounded, read_capped, retry_after_of};
+use super::exchange::{
+    bounded, read_capped, read_error_body_capped, retry_after_of, truncate_error_body,
+};
 use super::{Inner, PATH_AUTH_EPOCH};
-use crate::error::{AUTH_EPOCH_MISMATCH_CODE, Error, HttpError, Sentinel, TransportError};
+use crate::error::{AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError};
 use crate::json;
 use crate::transport::Outgoing;
 
@@ -33,23 +35,15 @@ pub fn valid_epoch(value: &str) -> bool {
 }
 
 fn transport_error(op: &str, cause: Error) -> Error {
-    if cause.is(Sentinel::Http1ProbeOnly) {
+    if cause.is_http1_probe_only() {
         return cause;
     }
-    let cause = if cause.is(Sentinel::NotSent) {
+    let cause = if cause.is_not_sent() {
         cause
     } else {
-        Error::wrap(
-            Sentinel::NotSent.text(),
-            vec![Error::sentinel(Sentinel::NotSent), cause],
-        )
+        Error::not_sent("", Some(cause))
     };
-    Error::transport(TransportError {
-        op: op.to_owned(),
-        url: PATH_AUTH_EPOCH.to_owned(),
-        idempotent: false,
-        cause: Some(cause),
-    })
+    Error::transport(TransportError::new(op, PATH_AUTH_EPOCH, false, Some(cause)))
 }
 
 impl Epoch {
@@ -76,7 +70,7 @@ impl Epoch {
 impl Inner {
     pub(crate) async fn auth_epoch(&self, deadline: Instant) -> Result<Arc<str>, Error> {
         if Instant::now() >= deadline {
-            let error = Error::sentinel(Sentinel::DeadlineExceeded);
+            let error = Error::from_kind(ErrorKind::DeadlineExceeded);
             return Err(transport_error("discover authentication epoch", error));
         }
         if let Some(value) = self.epoch.current() {
@@ -94,10 +88,10 @@ impl Inner {
                 self.epoch.store(&value);
                 Ok(value)
             }
-            Err(error) if error.is(Sentinel::NotSent) => Err(error),
+            Err(error) if error.is_not_sent() => Err(error),
             Err(error) => Err(Error::not_sent(
                 "discover authentication epoch",
-                vec![error],
+                Some(error),
             )),
         }
     }
@@ -110,25 +104,34 @@ impl Inner {
             body: Vec::new(),
         };
         self.check_probe_route(&Method::GET, PATH_AUTH_EPOCH)?;
-        let mut incoming = bounded(deadline, self.transport.send(&self.base, &request))
-            .await
-            .map_err(|error| transport_error("discover authentication epoch", error))?;
+        let mut incoming = bounded(
+            deadline,
+            self.transport.send(&self.base, &request, deadline),
+        )
+        .await
+        .map_err(|error| transport_error("discover authentication epoch", error))?;
         if let Some(refusal) = super::exchange::redirect_refusal(&self.base, &incoming) {
             return Err(transport_error("discover authentication epoch", refusal));
         }
         if incoming.status != 200 {
-            return Err(Error::http(HttpError {
-                status: incoming.status,
-                url: PATH_AUTH_EPOCH.to_owned(),
-                retry_after: retry_after_of(&incoming.headers),
-                body: String::new(),
-                code: None,
-            }));
+            let retry_after = retry_after_of(&incoming.headers);
+            let payload =
+                read_error_body_capped(&mut incoming.body, deadline, RESPONSE_MAX_BYTES).await;
+            return Err(Error::http(
+                HttpError::new(
+                    incoming.status,
+                    PATH_AUTH_EPOCH,
+                    &truncate_error_body(payload.bytes()),
+                )
+                .with_retry_after(retry_after),
+            ));
         }
         let payload = read_capped(&mut incoming.body, deadline, RESPONSE_MAX_BYTES)
             .await
             .map_err(|error| match error {
-                ReadError::TooLarge { .. } => Error::sentinel(Sentinel::ResponseTooLarge),
+                ReadError::TooLarge { .. } => Error::from_kind(ErrorKind::ResponseTooLarge {
+                    limit: Some(RESPONSE_MAX_BYTES),
+                }),
                 ReadError::Body(error) => transport_error("read authentication epoch", error),
             })?;
         parse_epoch(&payload)
@@ -140,7 +143,7 @@ impl Inner {
         error: &HttpError,
         refreshed: &mut bool,
     ) -> bool {
-        if error.status != 401 || error.code() != Some(AUTH_EPOCH_MISMATCH_CODE) {
+        if error.status() != 401 || error.code() != Some(AUTH_EPOCH_MISMATCH_CODE) {
             return false;
         }
         let Some((used, _)) = nonce.split_once('.') else {

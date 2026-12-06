@@ -3,7 +3,7 @@ mod tests;
 
 use std::time::{Duration, SystemTime};
 
-pub const MAX_RETRY_AFTER: Duration = Duration::from_nanos(i64::MAX as u64);
+pub const MAX_RETRY_AFTER: Duration = Duration::from_hours(24);
 
 pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();

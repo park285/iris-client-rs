@@ -4,17 +4,14 @@ use http::header::{LOCATION, RETRY_AFTER};
 
 use super::queries::media_request;
 use super::support::{ACCEPTED, Reply, Server, Turn, constant, serve, serve_protected};
-use crate::client::SendOptions;
-use crate::error::{Error, Sentinel, chain_text};
+use crate::error::{Error, ErrorKind, HttpError, TransportError, chain_text};
+use crate::types::TextOptions;
 
 const LIMIT: usize = 16 << 20;
 const STATUS: &str = r#"{"requestId":"r1","state":"queued","updatedAtEpochMs":1}"#;
 
-fn keyed() -> SendOptions {
-    SendOptions {
-        client_request_id: Some("limit-test".to_owned()),
-        ..SendOptions::default()
-    }
+fn keyed() -> TextOptions {
+    TextOptions::new().with_client_request_id("limit-test")
 }
 
 async fn status_of(server: &Server) -> Result<(), Error> {
@@ -31,6 +28,25 @@ async fn reply_of(server: &Server) -> Result<(), Error> {
 
 fn oversized_detail() -> Reply {
     Reply::json(200, format!(r#"{{"detail":"{}"#, "x".repeat(32 << 20)))
+}
+
+fn has_transport_cause(error: &Error, expected: &ErrorKind) -> bool {
+    matches!(
+        (
+            error
+                .transport_error()
+                .and_then(TransportError::cause)
+                .map(Error::kind),
+            expected
+        ),
+        (
+            Some(ErrorKind::UnexpectedResponseBytes),
+            ErrorKind::UnexpectedResponseBytes
+        ) | (
+            Some(ErrorKind::ResponseDrainTimeout),
+            ErrorKind::ResponseDrainTimeout
+        )
+    )
 }
 
 #[tokio::test]
@@ -89,6 +105,23 @@ async fn typed_response_limit_counts_value_and_trailer_bytes() {
 }
 
 #[tokio::test]
+async fn exact_limit_body_with_non_whitespace_trailer_is_unexpected_bytes() {
+    let body = format!("{}{}", member_body(LIMIT, 0), "x");
+    let server = constant(move || Reply::json(200, body.clone())).await;
+    let error = server
+        .client()
+        .get_members(1)
+        .await
+        .expect_err("non-whitespace trailer");
+    assert!(
+        has_transport_cause(&error, &ErrorKind::UnexpectedResponseBytes)
+            && error.is_transport()
+            && !error.is_retryable(),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn oversized_unknown_member_is_bounded() {
     let server = serve_protected(|_| async {
         let zeros = "0,".repeat((LIMIT / 2) + 1);
@@ -115,7 +148,7 @@ async fn trailer_must_be_bounded_whitespace() {
     .await;
     let error = status_of(&second).await.expect_err("second value");
     assert!(
-        error.is(Sentinel::UnexpectedResponseBytes)
+        has_transport_cause(&error, &ErrorKind::UnexpectedResponseBytes)
             && error.is_transport()
             && !error.is_retryable(),
         "{error}"
@@ -131,7 +164,7 @@ async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
     let get = serve_protected(|_| async { Reply::json(200, format!("{STATUS} trailing")) }).await;
     let error = status_of(&get).await.expect_err("trailing get bytes");
     assert!(
-        error.is(Sentinel::UnexpectedResponseBytes)
+        has_transport_cause(&error, &ErrorKind::UnexpectedResponseBytes)
             && error.is_transport()
             && !error.is_retryable(),
         "{error}"
@@ -139,13 +172,13 @@ async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
     assert!(
         error
             .transport_error()
-            .is_some_and(|transport| transport.idempotent)
+            .is_some_and(TransportError::idempotent)
     );
     let post =
         serve_protected(|_| async { Reply::json(200, format!("{ACCEPTED} trailing")) }).await;
     let error = reply_of(&post).await.expect_err("trailing post bytes");
     assert!(
-        error.is(Sentinel::UnexpectedResponseBytes)
+        has_transport_cause(&error, &ErrorKind::UnexpectedResponseBytes)
             && error.is_transport()
             && !error.is_retryable(),
         "{error}"
@@ -153,7 +186,7 @@ async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
     assert!(
         error
             .transport_error()
-            .is_some_and(|transport| transport.idempotent)
+            .is_some_and(TransportError::idempotent)
     );
 }
 
@@ -168,7 +201,7 @@ async fn stalled_trailer_drain_is_time_bounded() {
         started.elapsed()
     );
     assert!(
-        error.is(Sentinel::ResponseDrainTimeout) && error.is_transport(),
+        has_transport_cause(&error, &ErrorKind::ResponseDrainTimeout) && error.is_transport(),
         "{error}"
     );
 }
@@ -180,14 +213,11 @@ async fn reply_decode_failures_are_transport_errors() {
     for server in [partial, failing] {
         let error = server
             .client()
-            .send_message("room-a", "hello", &SendOptions::default())
+            .send_message("room-a", "hello", &TextOptions::default())
             .await
             .expect_err("decode failure");
         let transport = error.transport_error().expect("transport error");
-        assert_eq!(
-            (transport.op.as_str(), transport.url.as_str()),
-            ("post", "/reply")
-        );
+        assert_eq!((transport.op(), transport.url()), ("post", "/reply"));
     }
 }
 
@@ -205,9 +235,7 @@ async fn interrupted_query_and_media_bodies_are_retryable_transport_errors() {
     let errors =
         [status_of(&status).await, fetched].map(|outcome| outcome.expect_err("interrupted"));
     for error in errors {
-        let idempotent = error
-            .transport_error()
-            .map(|transport| transport.idempotent);
+        let idempotent = error.transport_error().map(TransportError::idempotent);
         assert!(idempotent == Some(true) && error.is_retryable(), "{error}");
     }
 }
@@ -226,7 +254,7 @@ async fn signed_post_is_not_replayed_across_a_redirect() {
     let origin = constant(move || Reply::text(307, "").header(LOCATION, &location)).await;
     let error = origin
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("redirect refused");
     assert!(error.is_transport(), "{error}");
@@ -241,7 +269,7 @@ async fn a_refused_redirect_does_not_echo_credentials() {
     let origin = constant(move || Reply::text(307, "").header(LOCATION, &location)).await;
     let error = origin
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("redirect refused");
     let text = chain_text(&error);
@@ -259,7 +287,7 @@ async fn a_non_ascii_redirect_is_refused_with_its_origin() {
     let origin = constant(move || Reply::text(307, "").header(LOCATION, &location)).await;
     let error = origin
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("redirect refused");
     assert!(
@@ -281,7 +309,7 @@ async fn a_scheme_relative_redirect_names_the_target_origin() {
     let origin = constant(move || Reply::text(307, "").header(LOCATION, &location)).await;
     let error = origin
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("redirect refused");
     assert!(error.is_transport(), "{error}");
@@ -314,7 +342,7 @@ async fn reply_status_cannot_confirm_a_different_request() {
         assert!(
             error
                 .transport_error()
-                .is_some_and(|transport| transport.idempotent)
+                .is_some_and(TransportError::idempotent)
         );
         let protected = server.protected();
         assert_eq!(protected.len(), 1);
@@ -361,7 +389,7 @@ async fn conflict(body: String) -> Error {
     let server = constant(move || Reply::json(409, body.clone())).await;
     server
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("conflict")
 }
@@ -371,10 +399,7 @@ async fn error_code_is_read_before_truncation_and_redaction() {
     let raw = r#"{"message":"request failed","code":"CLIENT_REQUEST_ID_FAILED"}"#;
     let error = conflict(raw.to_owned()).await;
     assert_eq!(error.http_error_code(), Some("CLIENT_REQUEST_ID_FAILED"));
-    assert_eq!(
-        error.http_error().map(|failure| failure.body.as_str()),
-        Some(raw)
-    );
+    assert_eq!(error.http_error().map(HttpError::body), Some(raw));
     let long = format!(
         r#"{{"message":"{}","code":"CLIENT_REQUEST_ID_OUTCOME_UNKNOWN"}}"#,
         "x".repeat(640)
@@ -387,7 +412,7 @@ async fn error_code_is_read_before_truncation_and_redaction() {
     assert!(
         error
             .http_error()
-            .is_some_and(|failure| failure.body.len() <= 512)
+            .is_some_and(|failure| failure.body().len() <= 512)
     );
     let secret = r#"{"message":"Authorization: private-value","code":"CLIENT_REQUEST_ID_FAILED"}"#;
     let error = conflict(secret.to_owned()).await;
@@ -409,12 +434,12 @@ async fn error_code_requires_a_complete_in_budget_body() {
     .await;
     let error = server
         .client()
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("conflict");
     assert_eq!(error.http_error_code(), None);
     assert_eq!(
-        error.http_error().map(|failure| failure.status),
+        error.http_error().map(HttpError::status),
         Some(409),
         "{error}"
     );
@@ -430,7 +455,7 @@ async fn retry_after_header_is_kept_on_the_error() {
     .await;
     let error = server.client().get_rooms().await.expect_err("rate limited");
     assert_eq!(
-        error.http_error().and_then(|failure| failure.retry_after),
+        error.http_error().and_then(HttpError::retry_after),
         Some(Duration::from_secs(3))
     );
 }

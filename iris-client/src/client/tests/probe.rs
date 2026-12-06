@@ -1,12 +1,14 @@
 use std::future::ready;
 use std::io::Write;
+use std::time::Duration;
 
 use http::Method;
 use http::header::CONNECTION;
 
 use super::support::{Reply, TOKEN, serve, serve_protected, success_for};
-use crate::client::{Client, SendOptions, TransportKind};
-use crate::error::{Sentinel, chain_text};
+use crate::client::{Client, TransportKind};
+use crate::error::{ErrorKind, HttpError, chain_text};
+use crate::types::TextOptions;
 
 #[tokio::test]
 async fn http1_transport_allows_only_loopback_probes() {
@@ -19,12 +21,12 @@ async fn http1_transport_allows_only_loopback_probes() {
         .expect("probe client");
     client.ping().await.expect("probe");
     let reply = client
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("probe only");
     assert!(reply.is_not_sent() && !reply.is_transport(), "{reply}");
     assert!(
-        reply.is(Sentinel::Http1ProbeOnly) && !reply.is_retryable(),
+        reply.is_http1_probe_only() && !reply.is_retryable(),
         "{reply}"
     );
     let rooms = client.get_rooms().await.expect_err("probe only");
@@ -43,8 +45,8 @@ async fn http1_transport_allows_only_loopback_probes() {
     assert_eq!(requests[0].header(&CONNECTION), Some("close"));
 }
 
-#[tokio::test]
-async fn builder_rejects_missing_values_and_bad_configuration() {
+#[test]
+fn builder_rejects_missing_values_and_bad_configuration() {
     let cases = [
         (
             Client::builder().bot_token("token"),
@@ -58,10 +60,24 @@ async fn builder_rejects_missing_values_and_bad_configuration() {
         ),
         (
             Client::builder()
+                .base_url("https://iris.test")
+                .bot_token("token")
+                .timeout(Duration::ZERO),
+            "iris: client timeout must be positive",
+        ),
+        (
+            Client::builder()
                 .base_url("https://user:secret@host.invalid")
                 .bot_token("token"),
             "iris: invalid base endpoint",
         ),
+    ];
+    assert_rejected_builders(cases);
+}
+
+#[test]
+fn builder_rejects_bad_transport_and_tls_configuration() {
+    let cases = [
         (
             Client::builder()
                 .base_url("https://iris.test")
@@ -89,6 +105,10 @@ async fn builder_rejects_missing_values_and_bad_configuration() {
             "loopback",
         ),
     ];
+    assert_rejected_builders(cases);
+}
+
+fn assert_rejected_builders<const N: usize>(cases: [(crate::ClientBuilder, &str); N]) {
     for (builder, expected) in cases {
         let error = builder.build().expect_err(expected);
         let message = chain_text(&error);
@@ -133,7 +153,10 @@ async fn builder_reports_missing_and_empty_ca_files() {
         .bot_token("token")
         .build()
         .expect_err("missing CA");
-    assert!(missing.is(Sentinel::MissingH3CaCertFile), "{missing}");
+    assert!(
+        matches!(missing.kind(), ErrorKind::MissingH3CaCertFile),
+        "{missing}"
+    );
     let mut empty = tempfile::NamedTempFile::new().expect("temp file");
     empty.write_all(b"").expect("write");
     let path = empty.path().to_str().expect("utf-8 path").to_owned();
@@ -207,10 +230,7 @@ async fn ping_status_errors_are_not_retried() {
     ] {
         let server = serve(move |_| ready(Reply::text(status, "status"))).await;
         let error = server.client().ping().await.expect_err("status");
-        assert_eq!(
-            error.http_error().map(|failure| failure.status),
-            Some(status)
-        );
+        assert_eq!(error.http_error().map(HttpError::status), Some(status));
         assert_eq!(
             (error.is_permanent(), error.is_retryable()),
             (permanent, retryable),
@@ -226,7 +246,26 @@ async fn ping_transport_failure_is_a_transport_error() {
     let error = server.client().ping().await.expect_err("aborted");
     assert!(error.is_transport() && error.is_retryable(), "{error}");
     let transport = error.transport_error().expect("transport error");
-    assert_eq!(transport.op, "ping");
-    assert_eq!(transport.url, format!("{}/ready", server.url()));
+    assert_eq!(transport.op(), "ping");
+    assert_eq!(transport.url(), format!("{}/ready", server.url()));
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn http1_ping_honors_client_timeout_deadline() {
+    let server = serve(|_| std::future::pending()).await;
+    let client = Client::builder()
+        .base_url(server.url())
+        .bot_token(TOKEN)
+        .transport(TransportKind::Http1)
+        .timeout(Duration::from_millis(100))
+        .build()
+        .expect("probe client");
+    let started = std::time::Instant::now();
+    let error = client.ping().await.expect_err("deadline");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        error.is_deadline_exceeded() && error.is_transport(),
+        "{error}"
+    );
 }

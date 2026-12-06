@@ -3,10 +3,9 @@ mod tests;
 
 use std::fmt;
 use std::mem;
+use std::sync::Arc;
 
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::value::RawValue;
 
 use crate::error::Error;
 use crate::hmac::normalize_message_id;
@@ -19,28 +18,39 @@ const MAX_ATTACHMENT_CHARS: usize = 65_536;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 256 << 10;
 const INVALID_REQUEST: &str = "iris webhook: invalid webhook request";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EventPayload(Box<RawValue>);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EventPayload(Arc<jsonv::RawJson>);
+
+impl<'de> Deserialize<'de> for EventPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        jsonv::RawJson::deserialize(deserializer).map(|raw| Self(Arc::new(raw)))
+    }
+}
 
 impl EventPayload {
-    pub fn from_json(json: String) -> Result<Self, serde_json::Error> {
-        jsonv::validate(&json).map_err(serde_json::Error::custom)?;
-        RawValue::from_string(json).map(Self)
+    pub fn from_json(json: impl AsRef<str>) -> Result<Self, Error> {
+        jsonv::Syntax::STRICT
+            .from_str::<jsonv::RawJson>(json.as_ref())
+            .map(|raw| Self(Arc::new(raw)))
+            .map_err(Error::json)
     }
 
     pub fn get(&self) -> &str {
-        self.0.get()
+        self.0.as_str()
+    }
+
+    pub(crate) fn raw(&self) -> &jsonv::RawJson {
+        &self.0
     }
 }
 
-impl PartialEq for EventPayload {
-    fn eq(&self, other: &Self) -> bool {
-        self.get() == other.get()
+impl Serialize for EventPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = serde_json::value::RawValue::from_string(self.0.as_str().to_owned())
+            .map_err(serde::ser::Error::custom)?;
+        raw.serialize(serializer)
     }
 }
-
-impl Eq for EventPayload {}
 
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -182,7 +192,7 @@ pub struct Message {
 
 #[derive(Debug)]
 pub(super) enum ParseFailure {
-    Decode(serde_json::Error),
+    Decode(Error),
     Invalid,
     InvalidMessageId,
 }
@@ -237,12 +247,11 @@ impl WebhookRequest {
             && within(&self.attachment, MAX_ATTACHMENT_CHARS)
     }
 
-    pub(super) fn is_valid(&self) -> bool {
+    fn has_valid_fields(&self) -> bool {
         self.has_valid_text()
             && required(&self.room)
             && required(&self.user_id)
             && self.has_valid_optionals()
-            && normalize_message_id(&self.message_id).is_some()
             && self
                 .event_payload
                 .as_ref()
@@ -252,18 +261,23 @@ impl WebhookRequest {
                 .iter()
                 .all(|mention| !mention.user_id.trim().is_empty())
     }
+
+    #[cfg(test)]
+    pub(super) fn is_valid(&self) -> bool {
+        self.has_valid_fields() && normalize_message_id(&self.message_id).is_some()
+    }
 }
 
 pub(super) fn parse_request(body: &[u8]) -> Result<WebhookRequest, ParseFailure> {
     let mut request: WebhookRequest = json::decode(body).map_err(ParseFailure::Decode)?;
-    if !request.is_valid() {
+    if !request.has_valid_fields() {
         return Err(ParseFailure::Invalid);
     }
-    let message_id = normalize_message_id(&request.message_id)
-        .filter(|id| !id.is_empty())
-        .ok_or(ParseFailure::InvalidMessageId)?
-        .to_owned();
-    request.message_id = message_id;
+    let normalized = normalize_message_id(&request.message_id).ok_or(ParseFailure::Invalid)?;
+    if normalized.is_empty() {
+        return Err(ParseFailure::InvalidMessageId);
+    }
+    request.message_id = normalized.to_owned();
     Ok(request)
 }
 

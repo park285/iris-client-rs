@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use iris_h3::CanonicalIp;
 use tokio::sync::Notify;
 use tokio::task::{JoinSet, yield_now};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, span};
 
 use super::{BaseUrlDialGuard, DialGuardOptions, Lookup, Resolve};
-use crate::error::{Error, Sentinel, chain_text};
+use crate::error::{Error, chain_text};
 use crate::transport::DialGuard;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -132,7 +133,7 @@ async fn literal_ip_hosts_skip_the_resolver() {
         .await
         .expect("guard");
     public
-        .check(ip(90))
+        .check(CanonicalIp::try_new(ip(90)).expect("canonical"))
         .await
         .expect("allowed through the trait");
 }
@@ -306,12 +307,31 @@ async fn invalid_base_urls_are_rejected() {
 }
 
 #[tokio::test]
+async fn zero_durations_and_max_stale_below_ttl_are_rejected() {
+    let invalid = [
+        DialGuardOptions::new().with_ttl(Duration::ZERO),
+        DialGuardOptions::new().with_max_stale(Duration::ZERO),
+        DialGuardOptions::new().with_resolve_timeout(Duration::ZERO),
+        DialGuardOptions::new()
+            .with_ttl(Duration::from_secs(60))
+            .with_max_stale(Duration::from_secs(30)),
+    ];
+    for options in invalid {
+        let script = Script::new([Answer::Ips(vec![ip(1)])]);
+        let error = guard_with(BASE, &script, options)
+            .await
+            .expect_err("invalid options");
+        assert_eq!(script.calls(), 0, "{error}");
+    }
+}
+
+#[tokio::test]
 async fn unbounded_durations_do_not_overflow_the_clock() {
     let script = Script::new([Answer::Ips(vec![ip(40)])]);
-    let options = DialGuardOptions {
-        ttl: Duration::MAX,
-        resolve_timeout: Duration::MAX,
-    };
+    let options = DialGuardOptions::new()
+        .with_ttl(Duration::MAX)
+        .with_max_stale(Duration::MAX)
+        .with_resolve_timeout(Duration::MAX);
     let guard = guard_with(BASE, &script, options).await.expect("guard");
     guard.allow(ip(40)).await.expect("allowed");
     guard.allow(ip(41)).await.expect_err("denied");
@@ -320,14 +340,11 @@ async fn unbounded_durations_do_not_overflow_the_clock() {
 #[tokio::test(start_paused = true)]
 async fn initial_resolve_is_bounded_by_the_resolve_timeout() {
     let script = Script::new([Answer::Hang]);
-    let options = DialGuardOptions {
-        resolve_timeout: Duration::from_millis(1),
-        ..DialGuardOptions::default()
-    };
+    let options = DialGuardOptions::new().with_resolve_timeout(Duration::from_millis(1));
     let error = guard_with(BASE, &script, options)
         .await
         .expect_err("timeout");
-    assert!(error.is(Sentinel::DeadlineExceeded), "{error}");
+    assert!(error.is_deadline_exceeded(), "{error}");
     assert!(chain_text(&error).contains("iris.test"), "{error}");
 }
 
@@ -372,6 +389,33 @@ async fn a_failed_refresh_is_retried_after_a_short_delay() {
         .await
         .expect("refreshed after the delay");
     assert_eq!(script.calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_stale_bounds_how_long_stale_allowset_can_be_served() {
+    let script = Script::new([
+        Answer::Ips(vec![ip(50)]),
+        Answer::Fail("dns down 1"),
+        Answer::Fail("dns down 2"),
+        Answer::Ips(vec![ip(50)]),
+    ]);
+    let options = DialGuardOptions::new()
+        .with_ttl(Duration::from_secs(10))
+        .with_max_stale(Duration::from_secs(20));
+    let guard = guard_with(BASE, &script, options).await.expect("guard");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    guard.allow(ip(50)).await.expect("stale inside max_stale");
+    script.reach(2).await;
+    yield_now().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    guard
+        .allow(ip(50))
+        .await
+        .expect_err("stale denied at max_stale");
+    assert_eq!(script.calls(), 3);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    guard.allow(ip(50)).await.expect("recovered");
+    assert_eq!(script.calls(), 4);
 }
 
 #[tokio::test(start_paused = true)]

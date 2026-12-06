@@ -11,11 +11,12 @@ use std::time::Duration;
 use http::header::CONTENT_LENGTH;
 use http::{HeaderValue, Uri};
 use http_body::{Body as _, SizeHint};
-use iris_h3::{Client, ClientOptions, Kind, QuicSettings, RecvBody, Roots};
+use iris_h3::{Client, ClientOptions, Kind, QuicSettings, RecvBody, TrustAnchors};
+use tokio::time::Instant;
 
-use super::{Body, DialGuard, FramePoll, Incoming, Outgoing, transport_failure};
+use super::{Body, Chunks, DialGuard, FramePoll, Incoming, Outgoing, transport_failure};
 use crate::endpoint::BaseEndpoint;
-use crate::error::{Error, Sentinel};
+use crate::error::{Error, ErrorKind};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PORT: u16 = 443;
@@ -29,7 +30,6 @@ pub struct H3Settings<'a> {
 pub struct H3Transport {
     client: Client,
     authority: String,
-    guarded: bool,
 }
 
 pub struct Stream(RecvBody);
@@ -46,9 +46,9 @@ impl Stream {
     }
 }
 
-fn load_roots(ca_file: Option<&Path>) -> Result<Roots, Error> {
-    let ca_file = ca_file.ok_or_else(|| Error::sentinel(Sentinel::MissingH3CaCertFile))?;
-    iris_h3::load_roots(ca_file).map_err(|error| Error::caused("iris", error))
+fn load_trust_anchors(ca_file: Option<&Path>) -> Result<TrustAnchors, Error> {
+    let ca_file = ca_file.ok_or_else(|| Error::from_kind(ErrorKind::MissingH3CaCertFile))?;
+    iris_h3::load_trust_anchors(ca_file).map_err(|error| Error::caused("iris", error))
 }
 
 pub fn join_host_port(host: &str, port: u16) -> String {
@@ -59,19 +59,19 @@ pub fn join_host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn port_of(base: &BaseEndpoint) -> Result<u16, Error> {
-    base.port().map_or(Ok(DEFAULT_PORT), |port| {
-        port.parse()
-            .map_err(|_| Error::message(format!("invalid port {port:?}")))
-    })
+const fn port_of(base: &BaseEndpoint) -> u16 {
+    match base.port() {
+        Some(port) => port.get(),
+        None => DEFAULT_PORT,
+    }
 }
 
 impl H3Transport {
     pub(crate) fn new(settings: H3Settings<'_>, base: &BaseEndpoint) -> Result<Self, Error> {
-        let roots = load_roots(settings.ca_file)?;
+        let anchors = load_trust_anchors(settings.ca_file)?;
         let config =
-            iris_h3::client_config(&roots, QuicSettings::STACK).map_err(transport_failure)?;
-        let port = port_of(base)?;
+            iris_h3::client_config(&anchors, QuicSettings::STACK).map_err(transport_failure)?;
+        let port = port_of(base);
         let options = ClientOptions {
             host: base.hostname().to_owned(),
             port,
@@ -81,34 +81,24 @@ impl H3Transport {
         };
         Ok(Self {
             authority: join_host_port(base.hostname(), port),
-            guarded: options.guard.is_some(),
             client: Client::new(config, options),
         })
     }
 
     fn failure(&self, error: iris_h3::Error) -> Error {
         let authority = &self.authority;
-        let denied = || Error::sentinel(Sentinel::H3EgressDenied);
         match error.kind() {
-            Kind::Resolve if self.guarded => {
-                let message = format!("resolve h3 dial addr {authority}");
-                Error::not_sent(&message, vec![transport_failure(error)])
-            }
-            Kind::Unusable => {
-                let denied = denied();
-                let message = format!("{denied}: reject h3 dial addr {authority}");
-                Error::not_sent(&message, vec![denied, transport_failure(error)])
-            }
-            Kind::Denied => {
-                let denied = denied();
-                let message = denied.to_string();
-                Error::not_sent(&message, vec![denied, transport_failure(error)])
-            }
-            Kind::Protocol => Error::caused("iris", error),
-            Kind::Closed => Error::wrap(
-                Sentinel::Closed.text(),
-                vec![Error::sentinel(Sentinel::Closed), transport_failure(error)],
+            Kind::Resolve => Error::not_sent(
+                format!("resolve h3 dial addr {authority}"),
+                Some(transport_failure(error)),
             ),
+            Kind::Unusable => Error::h3_egress_denied(
+                true,
+                Some(transport_failure(error).context(format!("reject h3 dial addr {authority}"))),
+            ),
+            Kind::Denied => Error::h3_egress_denied(true, Some(transport_failure(error))),
+            Kind::Protocol => Error::caused("iris", error),
+            Kind::Closed => Error::closed(Some(transport_failure(error))),
             _ => transport_failure(error),
         }
     }
@@ -117,12 +107,12 @@ impl H3Transport {
         &self,
         base: &BaseEndpoint,
         request: &Outgoing,
+        deadline: Instant,
     ) -> Result<Incoming, Error> {
         let message = message(base, request)?;
-        let response = self
-            .client
-            .send(&message, &request.body)
+        let response = tokio::time::timeout_at(deadline, self.client.send(message))
             .await
+            .map_err(|_| Error::from_kind(ErrorKind::DeadlineExceeded))?
             .map_err(|error| self.failure(error))?;
         Ok(Incoming {
             status: response.head.status.as_u16(),
@@ -136,11 +126,11 @@ impl H3Transport {
     }
 }
 
-fn message(base: &BaseEndpoint, request: &Outgoing) -> Result<http::Request<()>, Error> {
+fn message(base: &BaseEndpoint, request: &Outgoing) -> Result<http::Request<Chunks>, Error> {
     let uri: Uri = format!("{}{}", base.as_str(), request.target)
         .parse()
         .map_err(|error| Error::caused("build iris request", error))?;
-    let mut message = http::Request::new(());
+    let mut message = http::Request::new(Chunks::from_outgoing(request));
     *message.method_mut() = request.method.clone();
     *message.uri_mut() = uri;
     *message.headers_mut() = request.headers.clone();
@@ -153,8 +143,12 @@ fn message(base: &BaseEndpoint, request: &Outgoing) -> Result<http::Request<()>,
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
             .parse::<IpAddr>()
             .is_ok_and(|address| address.to_canonical().is_loopback())
 }

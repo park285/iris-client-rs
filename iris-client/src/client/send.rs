@@ -3,14 +3,15 @@ use bytes::Bytes;
 use http::Method;
 
 use super::exchange::Prepared;
-use super::{
-    Client, MIME_IMAGE_PNG, PATH_REPLY, ReplyFile, SendOptions, json_prepared,
-    validate_client_request_id,
-};
+use super::{Client, MIME_IMAGE_PNG, PATH_REPLY, json_prepared, validate_client_request_id};
 use crate::error::Error;
 use crate::hmac::{hex, sha256_hex};
+use crate::mime::MediaContentType;
 use crate::multipart::{self, Envelope};
-use crate::types::{MediaMetadata, PartSpec, ReplyAcceptedResponse, ReplyMention, ReplyRequest};
+use crate::types::{
+    FileOptions, ImageOptions, MediaMetadata, PartSpec, ReplyAcceptedResponse, ReplyFile,
+    ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, TextOptions,
+};
 
 const MSG_TYPE_TEXT: &str = "text";
 const MSG_TYPE_RICH_TEXT: &str = "richtext";
@@ -28,78 +29,49 @@ const ALLOWED_MEDIA_TYPES: [&str; 5] = [
 fn thread_id_value(thread_id: &str) -> Result<&str, Error> {
     let trimmed = thread_id.trim();
     if trimmed.is_empty() {
-        return Err(Error::message("iris: threadId must not be blank"));
+        return Err(Error::invalid_input("iris: threadId must not be blank"));
     }
     if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Error::message(format!(
+        return Err(Error::invalid_input(format!(
             "iris: threadId must be numeric, got {thread_id:?}"
         )));
     }
     Ok(trimmed)
 }
 
-fn checked_mention(mention: &ReplyMention) -> Result<ReplyMention, Error> {
-    let user_id = mention.user_id.normalized().map_err(Error::message)?;
-    if mention.len < 0 {
-        return Err(Error::message(format!(
-            "iris: mention len must be positive, got {}",
-            mention.len
-        )));
-    }
-    let has_nickname = !mention.nickname.trim().is_empty();
-    let has_range = !mention.at.is_empty() && mention.len > 0;
-    if !has_nickname && !has_range {
-        return Err(Error::message("iris: mention requires nickname or at/len"));
-    }
-    if let Some(position) = mention.at.iter().find(|position| **position <= 0) {
-        return Err(Error::message(format!(
-            "iris: mention at positions must be positive, got {position}"
-        )));
-    }
-    Ok(ReplyMention {
-        user_id,
-        ..mention.clone()
-    })
-}
-
-struct Checked<'a> {
+struct CheckedMeta<'a> {
     client_request_id: Option<&'a str>,
     thread_id: Option<&'a str>,
-    mentions: Vec<ReplyMention>,
 }
 
-fn check_send_options(options: &SendOptions) -> Result<Checked<'_>, Error> {
-    let client_request_id = match options.client_request_id.as_deref() {
+fn check_meta(meta: &ReplyMeta) -> Result<CheckedMeta<'_>, Error> {
+    let client_request_id = match meta.client_request_id.as_deref() {
         Some(id) => {
             validate_client_request_id(id)?;
             Some(id.trim())
         }
         None => None,
     };
-    let thread_id = options
-        .thread_id
-        .as_deref()
-        .map(thread_id_value)
-        .transpose()?;
-    let mentions = options
-        .mentions
-        .iter()
-        .map(checked_mention)
-        .collect::<Result<_, _>>()?;
-    Ok(Checked {
+    let thread_id = meta.thread_id.as_deref().map(thread_id_value).transpose()?;
+    Ok(CheckedMeta {
         client_request_id,
         thread_id,
-        mentions,
     })
 }
 
-const IMAGE_CONTENT_TYPE_ONLY_FOR_SEND_IMAGE: &str =
-    "iris: image_content_type is supported only for send_image";
+const fn is_mp4_brand(brand: [u8; 4]) -> bool {
+    matches!(
+        &brand,
+        b"mp41" | b"mp42" | b"isom" | b"iso2" | b"M4V " | b"avc1"
+    )
+}
 
-fn detect_image_content_type(data: &[u8]) -> Result<&'static str, Error> {
+fn detect_image_content_type(data: &[u8]) -> Result<MediaContentType, Error> {
     match data {
-        [0x89, b'P', b'N', b'G', ..] => Ok(MIME_IMAGE_PNG),
-        [0xFF, 0xD8, 0xFF, ..] => Ok("image/jpeg"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => {
+            Ok(MediaContentType::from_static(MIME_IMAGE_PNG))
+        }
+        [0xFF, 0xD8, 0xFF, ..] => Ok(MediaContentType::from_static("image/jpeg")),
         [
             b'R',
             b'I',
@@ -114,77 +86,54 @@ fn detect_image_content_type(data: &[u8]) -> Result<&'static str, Error> {
             b'B',
             b'P',
             ..,
-        ] => Ok("image/webp"),
-        [b'G', b'I', b'F', b'8', ..] => Ok("image/gif"),
-        [_, _, _, _, b'f', b't', b'y', b'p', _, _, _, _, ..] => Ok("video/mp4"),
-        _ => Err(Error::message("iris: unrecognized image format")),
+        ] => Ok(MediaContentType::from_static("image/webp")),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => {
+            Ok(MediaContentType::from_static("image/gif"))
+        }
+        [_, _, _, _, b'f', b't', b'y', b'p', b0, b1, b2, b3, ..]
+            if is_mp4_brand([*b0, *b1, *b2, *b3]) =>
+        {
+            Ok(MediaContentType::from_static("video/mp4"))
+        }
+        _ => Err(Error::invalid_input("iris: unrecognized image format")),
     }
 }
 
-fn normalize_media_content_type(content_type: &str) -> Result<&'static str, Error> {
-    let trimmed = content_type.trim();
-    let essence = trimmed.split_once(';').map_or(trimmed, |(head, _)| head);
-    let normalized = essence.trim().to_lowercase();
+fn ensure_allowed_media_type(content_type: &MediaContentType) -> Result<&'static str, Error> {
     ALLOWED_MEDIA_TYPES
         .into_iter()
-        .find(|allowed| *allowed == normalized)
+        .find(|allowed| *allowed == content_type.as_str())
         .ok_or_else(|| {
-            Error::message(format!(
-                "iris: unsupported image content type {content_type:?}"
+            Error::invalid_input(format!(
+                "iris: unsupported image content type {:?}",
+                content_type.as_str()
             ))
         })
 }
 
-fn image_content_types(
+fn detect_image_types(
     images: &[Bytes],
-    explicit: Option<&str>,
+    explicit: Option<&MediaContentType>,
 ) -> Result<Vec<&'static str>, Error> {
+    let explicit = explicit.map(ensure_allowed_media_type).transpose()?;
     let detected = images
         .iter()
         .enumerate()
         .map(|(index, image)| {
             detect_image_content_type(image)
-                .map_err(|error| error.context(&format!("image {index}")))
+                .and_then(|ct| ensure_allowed_media_type(&ct))
+                .map_err(|error| error.context(format!("image {index}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(explicit) = explicit else {
-        return Ok(detected);
-    };
-    let normalized = normalize_media_content_type(explicit)?;
-    if images.len() != 1 {
-        return Err(Error::message(IMAGE_CONTENT_TYPE_ONLY_FOR_SEND_IMAGE));
-    }
-    if normalized != detected[0] {
-        return Err(Error::message(format!(
-            "iris: imageContentType {normalized:?} does not match detected image format {:?}",
+    if let Some(expected) = explicit
+        && detected.first().is_some_and(|actual| *actual != expected)
+    {
+        return Err(Error::invalid_input(format!(
+            "iris: imageContentType {expected:?} does not match detected image format {:?}",
             detected[0]
         )));
     }
     Ok(detected)
-}
-
-fn validate_image_options(options: &SendOptions) -> Result<(), Error> {
-    if let Some(content_type) = &options.image_content_type {
-        normalize_media_content_type(content_type)?;
-    }
-    if !options.mentions.is_empty() {
-        return Err(Error::message(
-            "iris: mentions are supported only for text and richtext replies",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_file_options(options: &SendOptions) -> Result<(), Error> {
-    if options.image_content_type.is_some() {
-        return Err(Error::message(IMAGE_CONTENT_TYPE_ONLY_FOR_SEND_IMAGE));
-    }
-    if !options.mentions.is_empty() {
-        return Err(Error::message(
-            "iris: mentions are supported only for text and richtext replies",
-        ));
-    }
-    Ok(())
 }
 
 fn boundary() -> Result<String, Error> {
@@ -205,19 +154,6 @@ fn envelope_prepared(envelope: Envelope) -> Prepared {
     }
 }
 
-struct TextReply<'a> {
-    kind: &'a str,
-    room: &'a str,
-    data: &'a str,
-}
-
-struct ImageReply<'a> {
-    kind: &'a str,
-    room: &'a str,
-    images: &'a [Bytes],
-    content_types: &'a [&'static str],
-}
-
 fn image_manifest<'a>(images: &[Bytes], content_types: &[&'a str]) -> Vec<PartSpec<'a>> {
     images
         .iter()
@@ -233,57 +169,174 @@ fn image_manifest<'a>(images: &[Bytes], content_types: &[&'a str]) -> Vec<PartSp
         .collect()
 }
 
+struct TextReply<'a> {
+    kind: &'a str,
+    room: &'a str,
+    data: &'a str,
+    mentions: &'a [ReplyMention],
+}
+
+impl<'a> TextReply<'a> {
+    const fn text(room: &'a str, data: &'a str, mentions: &'a [ReplyMention]) -> Self {
+        Self {
+            kind: MSG_TYPE_TEXT,
+            room,
+            data,
+            mentions,
+        }
+    }
+
+    const fn rich_text(room: &'a str, data: &'a str, mentions: &'a [ReplyMention]) -> Self {
+        Self {
+            kind: MSG_TYPE_RICH_TEXT,
+            room,
+            data,
+            mentions,
+        }
+    }
+}
+
+struct ImageRequest<'a> {
+    kind: &'a str,
+    images: &'a [Bytes],
+    explicit: Option<&'a MediaContentType>,
+}
+
+impl<'a> ImageRequest<'a> {
+    const fn single(images: &'a [Bytes], explicit: Option<&'a MediaContentType>) -> Self {
+        Self {
+            kind: MSG_TYPE_IMAGE,
+            images,
+            explicit,
+        }
+    }
+
+    const fn multiple(images: &'a [Bytes]) -> Self {
+        Self {
+            kind: MSG_TYPE_IMAGE_MULTIPLE,
+            images,
+            explicit: None,
+        }
+    }
+}
+
+struct ImageBatch<'a> {
+    kind: &'a str,
+    room: &'a str,
+    images: &'a [Bytes],
+    content_types: &'a [&'a str],
+}
+
 impl Client {
+    pub async fn send_reply(
+        &self,
+        room: &str,
+        payload: ReplyPayload<'_>,
+        meta: &ReplyMeta,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        match payload {
+            ReplyPayload::Text { text, mentions } => self
+                .send_text(&TextReply::text(room, text, mentions), meta)
+                .await
+                .map_err(|error| error.context("send iris reply")),
+            ReplyPayload::RichText { markdown, mentions } => self
+                .send_text(&TextReply::rich_text(room, markdown, mentions), meta)
+                .await
+                .map_err(|error| error.context("send iris reply-richtext")),
+            ReplyPayload::Image { data, content_type } => self
+                .send_images(
+                    room,
+                    &ImageRequest::single(&[data], content_type.as_ref()),
+                    meta,
+                )
+                .await
+                .map_err(|error| error.context("send iris image")),
+            ReplyPayload::MultipleImages { images } => self
+                .send_images(room, &ImageRequest::multiple(images), meta)
+                .await
+                .map_err(|error| error.context("send iris multiple images")),
+            ReplyPayload::File { file } => self
+                .send_reply_file(room, file, meta)
+                .await
+                .map_err(|error| error.context("send iris file")),
+        }
+    }
+
     pub async fn send_message(
         &self,
         room: &str,
         message: &str,
-        options: &SendOptions,
+        options: &TextOptions,
     ) -> Result<ReplyAcceptedResponse, Error> {
-        let reply = TextReply {
-            kind: MSG_TYPE_TEXT,
+        self.send_reply(
             room,
-            data: message,
-        };
-        self.send_text(&reply, options)
-            .await
-            .map_err(|error| error.context("send iris reply"))
+            ReplyPayload::text(message, &options.mentions),
+            &options.meta,
+        )
+        .await
     }
 
     pub async fn send_rich_text(
         &self,
         room: &str,
         markdown: &str,
-        options: &SendOptions,
+        options: &TextOptions,
     ) -> Result<ReplyAcceptedResponse, Error> {
-        let reply = TextReply {
-            kind: MSG_TYPE_RICH_TEXT,
+        self.send_reply(
             room,
-            data: markdown,
-        };
-        self.send_text(&reply, options)
+            ReplyPayload::rich_text(markdown, &options.mentions),
+            &options.meta,
+        )
+        .await
+    }
+
+    pub async fn send_image(
+        &self,
+        room: &str,
+        image: impl Into<Bytes>,
+        options: &ImageOptions,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        self.send_reply(
+            room,
+            ReplyPayload::image(image.into(), options.content_type.clone()),
+            &options.meta,
+        )
+        .await
+    }
+
+    pub async fn send_multiple_images(
+        &self,
+        room: &str,
+        images: &[Bytes],
+        meta: &ReplyMeta,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        self.send_reply(room, ReplyPayload::multiple_images(images), meta)
             .await
-            .map_err(|error| error.context("send iris reply-richtext"))
+    }
+
+    pub async fn send_file(
+        &self,
+        room: &str,
+        file: &ReplyFile,
+        options: &FileOptions,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        self.send_reply(room, ReplyPayload::file(file), &options.meta)
+            .await
     }
 
     async fn send_text(
         &self,
         reply: &TextReply<'_>,
-        options: &SendOptions,
+        meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
-        let checked =
-            check_send_options(options).map_err(|error| error.context("validate send options"))?;
-        if options.image_content_type.is_some() {
-            let error = Error::message(IMAGE_CONTENT_TYPE_ONLY_FOR_SEND_IMAGE);
-            return Err(error.context("validate send options"));
-        }
+        let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let request = ReplyRequest {
             client_request_id: checked.client_request_id,
             kind: reply.kind,
             room: reply.room,
             data: reply.data,
             thread_id: checked.thread_id,
-            mentions: checked.mentions,
+            mentions: reply.mentions.to_vec(),
         };
         let prepared = json_prepared(PATH_REPLY, &request)?;
         self.inner
@@ -291,70 +344,40 @@ impl Client {
             .await
     }
 
-    pub async fn send_image(
-        &self,
-        room: &str,
-        image: impl Into<Bytes>,
-        options: &SendOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
-        let checked =
-            check_send_options(options).map_err(|error| error.context("validate send options"))?;
-        validate_image_options(options).map_err(|error| error.context("validate send options"))?;
-        let images = [image.into()];
-        multipart::validate_images(&images)
-            .map_err(|error| error.context("validate image payload"))?;
-        let content_types = image_content_types(&images, options.image_content_type.as_deref())
-            .map_err(|error| error.context("validate image content type"))?;
-        let reply = ImageReply {
-            kind: MSG_TYPE_IMAGE,
-            room,
-            images: &images,
-            content_types: &content_types,
-        };
-        self.send_images(&reply, &checked)
-            .await
-            .map_err(|error| error.context("send iris image"))
-    }
-
-    pub async fn send_multiple_images(
-        &self,
-        room: &str,
-        images: &[Bytes],
-        options: &SendOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
-        let checked =
-            check_send_options(options).map_err(|error| error.context("validate send options"))?;
-        validate_image_options(options).map_err(|error| error.context("validate send options"))?;
-        multipart::validate_images(images)
-            .map_err(|error| error.context("validate image payloads"))?;
-        if options.image_content_type.is_some() {
-            let error = Error::message(IMAGE_CONTENT_TYPE_ONLY_FOR_SEND_IMAGE);
-            return Err(error.context("validate image content type"));
-        }
-        let content_types = image_content_types(images, None)
-            .map_err(|error| error.context("validate image content type"))?;
-        let reply = ImageReply {
-            kind: MSG_TYPE_IMAGE_MULTIPLE,
-            room,
-            images,
-            content_types: &content_types,
-        };
-        self.send_images(&reply, &checked)
-            .await
-            .map_err(|error| error.context("send iris multiple images"))
-    }
-
     async fn send_images(
         &self,
-        reply: &ImageReply<'_>,
-        checked: &Checked<'_>,
+        room: &str,
+        request: &ImageRequest<'_>,
+        meta: &ReplyMeta,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
+        multipart::validate_images(request.images)
+            .map_err(|error| error.context("validate image payload"))?;
+        let content_types = detect_image_types(request.images, request.explicit)
+            .map_err(|error| error.context("validate image content type"))?;
+        self.post_images(
+            &ImageBatch {
+                kind: request.kind,
+                room,
+                images: request.images,
+                content_types: &content_types,
+            },
+            &checked,
+        )
+        .await
+    }
+
+    async fn post_images(
+        &self,
+        batch: &ImageBatch<'_>,
+        checked: &CheckedMeta<'_>,
     ) -> Result<ReplyAcceptedResponse, Error> {
         let metadata = MediaMetadata {
             client_request_id: checked.client_request_id,
-            kind: reply.kind,
-            room: reply.room,
+            kind: batch.kind,
+            room: batch.room,
             thread_id: checked.thread_id,
-            images: Some(image_manifest(reply.images, reply.content_types)),
+            images: Some(image_manifest(batch.images, batch.content_types)),
             files: None,
         };
         let metadata = serde_json::to_vec(&metadata)
@@ -362,8 +385,8 @@ impl Client {
         let envelope = multipart::image_envelope(
             &boundary()?,
             Bytes::from(metadata),
-            reply.images,
-            reply.content_types,
+            batch.images,
+            batch.content_types,
         )
         .map_err(|error| error.context("validate multipart envelope"))?;
         self.inner
@@ -374,17 +397,13 @@ impl Client {
             .await
     }
 
-    pub async fn send_file(
+    async fn send_reply_file(
         &self,
         room: &str,
         file: &ReplyFile,
-        options: &SendOptions,
+        meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
-        let checked =
-            check_send_options(options).map_err(|error| error.context("validate send options"))?;
-        validate_file_options(options).map_err(|error| error.context("validate send options"))?;
-        let content_type = multipart::normalize_reply_file(file)
-            .map_err(|error| error.context("validate file payload"))?;
+        let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let metadata = MediaMetadata {
             client_request_id: checked.client_request_id,
             kind: MSG_TYPE_FILE,
@@ -395,15 +414,15 @@ impl Client {
                 index: 0,
                 sha256_hex: sha256_hex(file.data()),
                 byte_length: file.data().len(),
-                content_type: &content_type,
+                content_type: file.content_type().as_str(),
                 file_name: Some(file.file_name()),
             }]),
         };
         let metadata = serde_json::to_vec(&metadata)
             .map_err(|error| Error::caused(format!("post {PATH_REPLY}: encode metadata"), error))?;
-        let envelope = multipart::file_envelope(&boundary()?, &metadata, file, &content_type)
-            .map_err(|error| {
-                error.context(&format!("post {PATH_REPLY}: create multipart body factory"))
+        let envelope =
+            multipart::file_envelope(&boundary()?, &metadata, file).map_err(|error| {
+                error.context(format!("post {PATH_REPLY}: create multipart body factory"))
             })?;
         self.inner
             .post_reply(
@@ -411,6 +430,5 @@ impl Client {
                 checked.client_request_id.is_some(),
             )
             .await
-            .map_err(|error| error.context("send iris file"))
     }
 }

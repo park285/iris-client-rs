@@ -1,40 +1,36 @@
+use std::time::Duration;
+
 use super::{
-    Error, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
+    Error, ErrorKind, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, Sentinel, TransportError,
-    chain_text,
+    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, TransportError, chain_text,
 };
 
 fn http(status: u16, code: Option<&str>) -> Error {
-    Error::http(HttpError {
-        status,
-        url: "/reply".to_owned(),
-        retry_after: None,
-        body: String::new(),
-        code: code.map(str::to_owned),
-    })
+    Error::http(HttpError::new(status, "/reply", "").with_code(code.map(str::to_owned)))
 }
 
 fn transport(idempotent: bool, cause: Option<Error>) -> Error {
-    Error::transport(TransportError {
-        op: "post".to_owned(),
-        url: "/reply".to_owned(),
-        idempotent,
-        cause,
-    })
+    Error::transport(TransportError::new("post", "/reply", idempotent, cause))
 }
 
 #[test]
-fn http_status_classification_matches_go_sentinels() {
+fn http_status_classification_matches_iris_contract() {
     let retryable = http(503, None).context("send");
     assert!(retryable.is_retryable() && !retryable.is_permanent());
-    assert_eq!(retryable.http_error().map(|error| error.status), Some(503));
+    assert_eq!(retryable.http_error().map(HttpError::status), Some(503));
     let permanent = http(400, None);
     assert!(permanent.is_permanent() && !permanent.is_retryable());
     assert!(http(401, None).is_auth_failed());
     assert!(http(403, None).is_auth_failed());
-    let limited = http(429, None);
+    let limited = Error::http(
+        HttpError::new(429, "/reply", "").with_retry_after(Some(Duration::from_secs(2))),
+    );
     assert!(limited.is_rate_limited() && limited.is_retryable() && !limited.is_permanent());
+    assert_eq!(
+        limited.http_error().and_then(HttpError::retry_after),
+        Some(Duration::from_secs(2))
+    );
 }
 
 #[test]
@@ -50,28 +46,24 @@ fn transport_classification_follows_idempotency_and_causes() {
         (transport(false, None), true, false, false),
         (transport(true, None), true, false, true),
         (
-            transport(false, Some(Error::sentinel(Sentinel::NotSent))),
+            transport(false, Some(Error::not_sent("", None))),
             false,
             true,
             true,
         ),
         (
+            transport(true, Some(Error::h3_egress_denied(true, None))),
+            false,
+            true,
+            false,
+        ),
+        (
             transport(
                 true,
-                Some(Error::wrap(
-                    "denied",
-                    vec![
-                        Error::sentinel(Sentinel::NotSent),
-                        Error::sentinel(Sentinel::H3EgressDenied),
-                    ],
-                )),
+                Some(Error::from_kind(ErrorKind::ResponseTooLarge {
+                    limit: None,
+                })),
             ),
-            false,
-            true,
-            false,
-        ),
-        (
-            transport(true, Some(Error::sentinel(Sentinel::ResponseTooLarge))),
             true,
             false,
             false,
@@ -88,103 +80,96 @@ fn transport_classification_follows_idempotency_and_causes() {
 fn identity_mismatch_is_permanent_and_not_retryable() {
     let error = transport(
         true,
-        Some(Error::sentinel(Sentinel::ReplyStatusIdentityMismatch)),
+        Some(Error::from_kind(ErrorKind::ReplyStatusIdentityMismatch)),
     );
     assert!(error.is_permanent() && !error.is_retryable() && error.is_transport());
 }
 
 #[test]
-fn unexpected_response_bytes_is_not_retryable_for_idempotent_transport() {
+fn unexpected_response_bytes_blocks_idempotent_transport_retry() {
     let direct = transport(
         true,
-        Some(Error::sentinel(Sentinel::UnexpectedResponseBytes)),
+        Some(Error::from_kind(ErrorKind::UnexpectedResponseBytes)),
     );
     let wrapped = transport(
         true,
-        Some(Error::sentinel(Sentinel::UnexpectedResponseBytes).context("decode response trailer")),
+        Some(
+            Error::from_kind(ErrorKind::UnexpectedResponseBytes).context("decode response trailer"),
+        ),
     );
     for error in [direct, wrapped] {
-        assert!(error.is(Sentinel::UnexpectedResponseBytes), "{error}");
+        assert!(matches!(
+            error
+                .transport_error()
+                .and_then(TransportError::cause)
+                .map(Error::kind),
+            Some(ErrorKind::UnexpectedResponseBytes)
+        ));
         assert!(error.is_transport() && !error.is_not_sent(), "{error}");
-        assert!(
-            !error.is(Sentinel::Retryable) && !error.is_retryable(),
-            "{error}"
-        );
+        assert!(!error.is_retryable(), "{error}");
     }
 }
 
 #[test]
-fn non_retryable_sentinels_block_transport_retry() {
+fn non_retryable_kinds_block_transport_retry() {
     let blocked = [
-        Sentinel::Permanent,
-        Sentinel::AuthFailed,
-        Sentinel::H3EgressDenied,
-        Sentinel::ResponseTooLarge,
-        Sentinel::UnexpectedResponseBytes,
-        Sentinel::ReplyStatusIdentityMismatch,
-        Sentinel::Http1ProbeOnly,
-        Sentinel::DuplicateQueryKey,
-        Sentinel::MissingH3CaCertFile,
-        Sentinel::Closed,
+        ErrorKind::Permanent,
+        ErrorKind::AuthFailed,
+        ErrorKind::H3EgressDenied {
+            not_sent: false,
+            cause: None,
+        },
+        ErrorKind::ResponseTooLarge { limit: None },
+        ErrorKind::UnexpectedResponseBytes,
+        ErrorKind::ReplyStatusIdentityMismatch,
+        ErrorKind::Http1ProbeOnly,
+        ErrorKind::DuplicateQueryKey,
+        ErrorKind::MissingH3CaCertFile,
+        ErrorKind::Closed { cause: None },
     ];
-    for sentinel in blocked {
-        let idempotent = transport(true, Some(Error::sentinel(sentinel)));
-        assert!(
-            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
-            "{sentinel:?}: {idempotent}"
-        );
+    for kind in blocked {
+        let idempotent = transport(true, Some(Error::from_kind(kind.clone())));
+        assert!(!idempotent.is_retryable(), "{idempotent}");
         let not_sent = transport(
             false,
-            Some(Error::not_sent("blocked", vec![Error::sentinel(sentinel)])),
+            Some(Error::not_sent("blocked", Some(Error::from_kind(kind)))),
         );
         assert!(
-            not_sent.is_not_sent()
-                && !not_sent.is_transport()
-                && !not_sent.is(Sentinel::Retryable)
-                && !not_sent.is_retryable(),
-            "{sentinel:?}: {not_sent}"
+            not_sent.is_not_sent() && !not_sent.is_transport() && !not_sent.is_retryable(),
+            "{not_sent}"
         );
     }
     for status in [400_u16, 401, 403, 404] {
         let idempotent = transport(true, Some(http(status, None)));
-        assert!(
-            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
-            "{status}: {idempotent}"
-        );
+        assert!(!idempotent.is_retryable(), "{status}: {idempotent}");
         let not_sent = transport(
             false,
-            Some(Error::not_sent("blocked", vec![http(status, None)])),
+            Some(Error::not_sent("blocked", Some(http(status, None)))),
         );
-        assert!(
-            !not_sent.is(Sentinel::Retryable) && !not_sent.is_retryable(),
-            "{status}: {not_sent}"
-        );
+        assert!(!not_sent.is_retryable(), "{status}: {not_sent}");
     }
 }
 
 #[test]
-fn transient_transport_sentinels_keep_retry_classification() {
-    for sentinel in [Sentinel::ResponseDrainTimeout, Sentinel::DeadlineExceeded] {
-        let idempotent = transport(true, Some(Error::sentinel(sentinel)));
+fn transient_transport_kinds_keep_retry_classification() {
+    for kind in [ErrorKind::ResponseDrainTimeout, ErrorKind::DeadlineExceeded] {
+        let idempotent = transport(true, Some(Error::from_kind(kind.clone())));
         assert!(
             idempotent.is_transport() && idempotent.is_retryable(),
-            "{sentinel:?}: {idempotent}"
+            "{idempotent}"
         );
-        let non_idempotent = transport(false, Some(Error::sentinel(sentinel)));
+        let non_idempotent = transport(false, Some(Error::from_kind(kind.clone())));
         assert!(
             non_idempotent.is_transport() && !non_idempotent.is_retryable(),
-            "{sentinel:?}: {non_idempotent}"
+            "{non_idempotent}"
         );
         let not_sent = transport(
             false,
-            Some(Error::not_sent(
-                "transient",
-                vec![Error::sentinel(sentinel)],
-            )),
+            Some(Error::not_sent("transient", Some(Error::from_kind(kind)))),
         );
         assert!(
             not_sent.is_not_sent() && !not_sent.is_transport() && not_sent.is_retryable(),
-            "{sentinel:?}: {not_sent}"
+            "{not_sent}"
         );
     }
     let epoch_mismatch = transport(true, Some(http(401, Some("AUTH_EPOCH_MISMATCH"))));
@@ -195,68 +180,15 @@ fn transient_transport_sentinels_keep_retry_classification() {
 }
 
 #[test]
-fn multi_child_wrap_blocks_retry_when_any_child_blocks_retry() {
-    let cases = [
-        Error::wrap(
-            "unexpected trailer after retryable status",
-            vec![
-                http(503, None),
-                Error::sentinel(Sentinel::UnexpectedResponseBytes),
-            ],
-        ),
-        Error::wrap(
-            "egress denied alongside retryable sentinel",
-            vec![
-                Error::sentinel(Sentinel::Retryable),
-                Error::sentinel(Sentinel::H3EgressDenied),
-            ],
-        ),
-        Error::wrap(
-            "closed alongside retryable status",
-            vec![http(503, None), Error::sentinel(Sentinel::Closed)],
-        ),
-        Error::wrap(
-            "nested transport alongside permanent sentinel",
-            vec![
-                transport(true, Some(http(503, None))),
-                Error::sentinel(Sentinel::Permanent),
-            ],
-        ),
-        transport(
-            true,
-            Some(Error::wrap(
-                "nested idempotent transport alongside permanent sentinel",
-                vec![transport(true, None), Error::sentinel(Sentinel::Permanent)],
-            )),
-        ),
-    ];
-    for error in cases {
-        let with_context = error.clone().context("post /reply");
-        for candidate in [error, with_context] {
-            assert!(
-                !candidate.is(Sentinel::Retryable) && !candidate.is_retryable(),
-                "{candidate}"
-            );
-        }
-    }
-}
-
-#[test]
 fn non_retryable_http_statuses_block_idempotent_transport_retry() {
     for status in [202_u16, 300, 304] {
         let idempotent = transport(true, Some(http(status, None)));
-        assert!(
-            !idempotent.is(Sentinel::Retryable) && !idempotent.is_retryable(),
-            "{status}: {idempotent}"
-        );
+        assert!(!idempotent.is_retryable(), "{status}: {idempotent}");
         let not_sent = transport(
             false,
-            Some(Error::not_sent("blocked", vec![http(status, None)])),
+            Some(Error::not_sent("blocked", Some(http(status, None)))),
         );
-        assert!(
-            !not_sent.is(Sentinel::Retryable) && !not_sent.is_retryable(),
-            "{status}: {not_sent}"
-        );
+        assert!(!not_sent.is_retryable(), "{status}: {not_sent}");
     }
     for retryable_http in [
         http(500, None),
@@ -265,22 +197,19 @@ fn non_retryable_http_statuses_block_idempotent_transport_retry() {
         http(401, Some("AUTH_EPOCH_MISMATCH")),
     ] {
         let wrapped = transport(true, Some(retryable_http));
-        assert!(
-            wrapped.is(Sentinel::Retryable) && wrapped.is_retryable(),
-            "{wrapped}"
-        );
+        assert!(wrapped.is_retryable(), "{wrapped}");
     }
 }
 
 #[test]
-fn transport_error_display_redacts_url_secrets() {
-    let error = Error::transport(TransportError {
-        op: "post".to_owned(),
-        url: "https://user:secret@iris.test/reply?token=abc123&room=42#frag".to_owned(),
-        idempotent: false,
-        cause: None,
-    });
-    let text = error.to_string();
+fn transport_constructor_enforces_redaction_at_creation() {
+    let transport_err = Error::transport(TransportError::new(
+        "post",
+        "https://user:secret@iris.test/reply?token=abc123&room=42#frag",
+        false,
+        None,
+    ));
+    let text = transport_err.to_string();
     for leaked in ["user", "secret", "abc123", "token", "room=42", "frag"] {
         assert!(!text.contains(leaked), "{text}");
     }
@@ -288,38 +217,25 @@ fn transport_error_display_redacts_url_secrets() {
 }
 
 #[test]
-fn http_error_display_redacts_body_tokens() {
-    let mut error = HttpError {
-        status: 500,
-        url: "/reply".to_owned(),
-        retry_after: None,
-        body: "error context Bearer abcdef1234567890 trailing".to_owned(),
-        code: None,
-    };
-    assert!(!error.to_string().contains("abcdef1234567890"));
-    error.body = "X-Iris-Secret: abcdef1234567890".to_owned();
-    assert!(!error.to_string().contains("abcdef1234567890"));
-    assert!(!format!("{error:?}").contains("abcdef1234567890"));
-}
-
-#[test]
-fn http_error_display_and_debug_omit_the_query() {
-    let error = HttpError {
-        status: 500,
-        url: "/rooms/1/nickname-history/search?match=exact&name=secret-nickname".to_owned(),
-        retry_after: None,
-        body: "boom".to_owned(),
-        code: None,
-    };
-    let wrapped = Error::http(error.clone()).context("get /rooms/1/nickname-history/search");
-    for text in [error.to_string(), format!("{error:?}"), wrapped.to_string()] {
-        assert!(!text.contains("secret-nickname"), "{text}");
-        assert!(text.contains("/rooms/1/nickname-history/search"), "{text}");
+fn http_constructor_enforces_redaction_at_creation() {
+    let http_err = HttpError::new(
+        500,
+        "/rooms/1/nickname-history/search?match=exact&name=secret-nickname",
+        "error context Bearer abcdef1234567890 trailing",
+    )
+    .with_message(Some("X-Iris-Secret: super-secret".to_owned()));
+    for output in [
+        http_err.to_string(),
+        format!("{http_err:?}"),
+        http_err.url().to_owned(),
+        http_err.body().to_owned(),
+        http_err.message().unwrap_or_default().to_owned(),
+    ] {
+        assert!(!output.contains("abcdef1234567890"), "{output}");
+        assert!(!output.contains("secret-nickname"), "{output}");
+        assert!(!output.contains("super-secret"), "{output}");
     }
-    assert_eq!(
-        error.to_string(),
-        "iris /rooms/1/nickname-history/search returned 500: boom"
-    );
+    assert_eq!(http_err.url(), "/rooms/1/nickname-history/search");
 }
 
 #[test]
@@ -378,13 +294,7 @@ fn client_request_id_conflict_predicates() {
 
 #[test]
 fn closed_transport_is_never_retryable() {
-    let closed = Error::wrap(
-        Sentinel::Closed.text(),
-        vec![
-            Error::sentinel(Sentinel::Closed),
-            Error::message("connection closed"),
-        ],
-    );
+    let closed = Error::closed(Some(Error::message("connection closed")));
     let error = transport(true, Some(closed)).context("post /reply");
     assert!(error.is_closed() && error.is_transport(), "{error}");
     assert!(!error.is_retryable(), "{error}");
@@ -392,88 +302,24 @@ fn closed_transport_is_never_retryable() {
 }
 
 #[test]
-fn each_level_displays_only_its_own_layer() {
+fn display_prints_full_chain_without_source_duplication() {
     let cause = http(503, None).context("fetch epoch");
-    let error = Error::not_sent("fetch epoch", vec![cause]).context("send reply");
+    let error = Error::not_sent("fetch epoch", Some(cause)).context("send reply");
+    let rendered = error.to_string();
     assert_eq!(
-        levels(&error),
-        [
-            "send reply",
-            "iris: request not sent: fetch epoch",
-            "fetch epoch",
-            "iris /reply returned 503",
-        ]
-    );
-    assert_eq!(
-        chain_text(&error),
+        rendered,
         "send reply: iris: request not sent: fetch epoch: fetch epoch: iris /reply returned 503"
     );
-    let marked = Error::not_sent("denied", vec![Error::sentinel(Sentinel::H3EgressDenied)]);
-    assert!(std::error::Error::source(&marked).is_none());
-}
+    assert_eq!(chain_text(&error), rendered);
+    assert!(std::error::Error::source(&error).is_none());
 
-#[test]
-fn no_level_repeats_its_source_text() {
-    let io = || std::io::Error::other("connection reset");
-    let errors = [
-        crate::transport::transport_failure(io()).context("post /reply"),
-        Error::caused("build iris request", io()),
-        Error::wrap(
-            Sentinel::Closed.text(),
-            vec![
-                Error::sentinel(Sentinel::Closed),
-                crate::transport::transport_failure(io()),
-            ],
-        ),
-        transport(true, Some(Error::caused("connect iris.test:443", io()))).context("get /rooms"),
-        Error::not_sent("discover authentication epoch", vec![http(503, None)]),
-    ];
-    for error in errors {
-        let levels = levels(&error);
-        for pair in levels.windows(2) {
-            assert!(!pair[0].contains(&pair[1]), "{levels:?}");
-        }
-        assert!(
-            chain_text(&error).contains("connection reset") || chain_text(&error).contains("503")
-        );
-    }
-}
-
-#[test]
-fn wrapped_foreign_errors_are_their_own_sources() {
-    let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-    let error = crate::transport::transport_failure(refused).context("post /reply");
-    let io = std::error::Error::source(&error)
-        .and_then(|source| source.downcast_ref::<std::io::Error>())
-        .map(std::io::Error::kind);
-    assert_eq!(io, Some(std::io::ErrorKind::ConnectionRefused));
-    assert_eq!(levels(&error).len(), 2);
-}
-
-fn levels(error: &Error) -> Vec<String> {
-    std::iter::successors(Some(error as &dyn std::error::Error), |error| {
-        error.source()
-    })
-    .map(ToString::to_string)
-    .collect()
-}
-
-#[test]
-fn foreign_causes_stay_reachable_through_transport_errors() {
-    let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-    let cause = Error::caused("dial tcp 127.0.0.1:1: connection refused", refused);
-    let error = transport(true, Some(cause)).context("get /rooms");
-    let found = std::iter::successors(Some(&error as &dyn std::error::Error), |error| {
-        error.source()
-    })
-    .find_map(|error| error.downcast_ref::<std::io::Error>())
-    .map(std::io::Error::kind);
-    assert_eq!(found, Some(std::io::ErrorKind::ConnectionRefused));
-    let typed = error.transport_error().expect("transport error");
-    let through_struct = std::error::Error::source(typed).map(ToString::to_string);
+    let io = std::io::Error::other("connection reset");
+    let caused =
+        transport(true, Some(Error::caused("connect iris.test:443", io))).context("get /rooms");
     assert_eq!(
-        through_struct.as_deref(),
-        Some("dial tcp 127.0.0.1:1: connection refused")
+        caused.to_string(),
+        "get /rooms: iris transport post /reply: connect iris.test:443: connection reset"
     );
-    assert!(error.is_retryable() && error.is_transport());
+    assert_eq!(chain_text(&caused), caused.to_string());
+    assert!(std::error::Error::source(&caused).is_none());
 }

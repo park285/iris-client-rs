@@ -1,6 +1,8 @@
 mod h3;
 mod http1;
 
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::mem::DropGuard;
@@ -12,6 +14,7 @@ use http::{HeaderMap, Method};
 use http_body::{Frame, SizeHint};
 use http_body_util::BodyExt;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub use self::h3::{H3Settings, H3Transport, is_loopback_host};
 pub use self::http1::Http1Transport;
@@ -29,6 +32,47 @@ pub struct Outgoing {
 impl Outgoing {
     pub(crate) fn body_length(&self) -> usize {
         self.body.iter().map(Bytes::len).sum()
+    }
+}
+
+pub struct Chunks {
+    pub chunks: VecDeque<Bytes>,
+    pub length: u64,
+}
+
+impl Chunks {
+    pub fn from_outgoing(request: &Outgoing) -> Self {
+        let length = u64::try_from(request.body_length()).unwrap_or(u64::MAX);
+        Self {
+            chunks: request.body.iter().cloned().collect(),
+            length,
+        }
+    }
+}
+
+impl http_body::Body for Chunks {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        Poll::Ready(this.chunks.pop_front().map(|chunk| {
+            this.length = this
+                .length
+                .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            Ok(Frame::data(chunk))
+        }))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.length)
     }
 }
 
@@ -94,10 +138,11 @@ impl Transport {
         &self,
         base: &BaseEndpoint,
         request: &Outgoing,
+        deadline: Instant,
     ) -> Result<Incoming, Error> {
         match self {
-            Self::H3(transport) => transport.send(base, request).await,
-            Self::Http1(transport) => transport.send(base, request).await,
+            Self::H3(transport) => transport.send(base, request, deadline).await,
+            Self::Http1(transport) => transport.send(base, request, deadline).await,
         }
     }
 
@@ -115,5 +160,8 @@ pub fn spawn_driver(task: impl Future<Output = ()> + Send + 'static) -> Driver {
 }
 
 pub fn transport_failure(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    if std::error::Error::source(&error).is_some() {
+        return Error::message(crate::error::chain_text(&error));
+    }
     Error::foreign(error)
 }

@@ -7,7 +7,7 @@ use http::header::CONTENT_TYPE;
 use super::support::{Reply, Server, constant, serve_protected, success_for};
 use crate::client::RoomEventsQuery;
 use crate::error::chain_text;
-use crate::types::MediaChunkRequest;
+use crate::types::{MediaChunkRequest, MediaKind, ReplyState};
 
 async fn echoing(body: &'static str) -> Server {
     constant(move || Reply::json(200, body)).await
@@ -119,7 +119,7 @@ async fn reply_status_reads_the_queried_request() {
         .get_reply_status("req-abc")
         .await
         .expect("status");
-    assert_eq!(snapshot.state, "completed");
+    assert_eq!(snapshot.state, ReplyState::from("completed"));
     assert_eq!(snapshot.updated_at_epoch_ms, 1_711_600_000_000);
     assert_eq!(snapshot.detail.as_deref(), Some("delivered"));
     assert_eq!(server.protected()[0].target, "/reply-status/req-abc");
@@ -149,18 +149,19 @@ async fn error_messages_omit_the_request_query() {
 }
 
 pub(super) fn media_request(message_id: &str) -> MediaChunkRequest {
-    MediaChunkRequest {
-        message_id: message_id.to_owned(),
-        source_generation_id: 0,
-        raw_source_log_id: 18,
-        source_log_id: 19,
-        chat_id: "9223372036854775807".to_owned(),
-        chat_log_id: "9223372036854775806".to_owned(),
-        kind: "2".to_owned(),
-        media_index: 0,
-        offset: 0,
-        length: 512 * 1024,
-    }
+    MediaChunkRequest::builder()
+        .message_id(message_id)
+        .source_generation_id(0)
+        .raw_source_log_id(18)
+        .source_log_id(19)
+        .chat_id("9223372036854775807")
+        .chat_log_id("9223372036854775806")
+        .kind(MediaKind::Image)
+        .media_index(0)
+        .offset(0)
+        .length(512 * 1024)
+        .build()
+        .expect("media request")
 }
 
 #[tokio::test]
@@ -183,21 +184,4 @@ async fn media_chunk_posts_a_signed_trimmed_request() {
         request.json(),
         serde_json::to_value(media_request("message-1")).expect("request JSON")
     );
-}
-
-#[tokio::test]
-async fn media_chunk_validation_precedes_transport() {
-    let server = echoing("{}").await;
-    let mut invalid = media_request("message-1");
-    invalid.chat_id = "01".to_owned();
-    let error = server
-        .client()
-        .fetch_media_chunk(&invalid)
-        .await
-        .expect_err("invalid");
-    assert!(
-        chain_text(&error).contains("chatId must be a canonical positive decimal"),
-        "{error}"
-    );
-    assert_eq!(server.requests().len(), 0);
 }

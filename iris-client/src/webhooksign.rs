@@ -9,34 +9,10 @@ use http::{HeaderMap, HeaderValue, Method, Request, header};
 
 use crate::error::Error;
 use crate::hmac::{
-    HEADER_IRIS_MESSAGE_ID, IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE,
+    self, HEADER_IRIS_MESSAGE_ID, IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE,
     IRIS_SIGNATURE_VERSION, IRIS_TIMESTAMP, MAX_MESSAGE_ID_BYTES, SIGNATURE_VERSION_V3, Signer,
     WebhookTranscript, canonical_target, hex, normalize_message_id, sha256_hex,
 };
-
-struct Signing<'a> {
-    method: &'a str,
-    target: &'a str,
-    timestamp: &'a str,
-    nonce: &'a str,
-    message_id: &'a str,
-    body_sha256: &'a str,
-}
-
-impl Signing<'_> {
-    fn canonical(&self, authority: &str) -> Result<String, crate::hmac::AuthorityError> {
-        WebhookTranscript {
-            authority,
-            method: self.method,
-            target: self.target,
-            timestamp: self.timestamp,
-            nonce: self.nonce,
-            message_id: self.message_id,
-            body_sha256: self.body_sha256,
-        }
-        .canonical()
-    }
-}
 
 pub fn sign_request<B: AsRef<[u8]>>(request: &mut Request<B>, secret: &str) -> Result<(), Error> {
     let timestamp = SystemTime::now()
@@ -75,9 +51,9 @@ fn signing_message_id(headers: &HeaderMap) -> Result<String, Error> {
     Ok(message_id.to_owned())
 }
 
-fn canonical_request<B>(request: &Request<B>, signing: &Signing<'_>) -> Result<String, Error> {
+fn signing_authority<B>(request: &Request<B>) -> Result<&str, Error> {
     let url_authority = request.uri().authority().map_or("", Authority::as_str);
-    let url_canonical = signing.canonical(url_authority).map_err(|error| {
+    hmac::validate_authority(url_authority).map_err(|error| {
         Error::message(format!(
             "canonical request: webhooksign: canonicalize URL authority: {error}"
         ))
@@ -88,26 +64,26 @@ fn canonical_request<B>(request: &Request<B>, signing: &Signing<'_>) -> Result<S
             "canonical request: webhooksign: request carries more than one Host header",
         ));
     };
-    let host = match host {
-        None => return Ok(url_canonical),
-        Some(value) => header_text(value).ok_or_else(|| {
-            Error::message("canonical request: webhooksign: request Host is not valid text")
-        })?,
+    let Some(value) = host else {
+        return Ok(url_authority);
     };
+    let host = header_text(value).ok_or_else(|| {
+        Error::message("canonical request: webhooksign: request Host is not valid text")
+    })?;
     if host.is_empty() {
-        return Ok(url_canonical);
+        return Ok(url_authority);
     }
-    let host_canonical = signing.canonical(host).map_err(|error| {
+    hmac::validate_authority(host).map_err(|error| {
         Error::message(format!(
             "canonical request: webhooksign: canonicalize request Host authority: {error}"
         ))
     })?;
-    if host_canonical != url_canonical {
+    if !hmac::same_authority(url_authority, host) {
         return Err(Error::message(
             "canonical request: webhooksign: request Host authority does not match URL authority",
         ));
     }
-    Ok(host_canonical)
+    Ok(url_authority)
 }
 
 fn header_value(value: &str) -> Result<HeaderValue, Error> {
@@ -143,17 +119,24 @@ pub(crate) fn sign_with<B: AsRef<[u8]>>(
             "webhooksign: timestamp and nonce are required",
         ));
     }
+    let authority = signing_authority(request)?;
     let target = signing_target(request.uri())?;
     let body_sha256 = sha256_hex(request.body().as_ref());
-    let signing = Signing {
+    let signature = WebhookTranscript {
+        authority,
         method: request.method().as_str(),
         target: &target,
         timestamp,
         nonce,
         message_id: &message_id,
         body_sha256: &body_sha256,
-    };
-    let signature = Signer::new(secret).sign(&canonical_request(request, &signing)?);
+    }
+    .sign(&Signer::new(secret))
+    .map_err(|error| {
+        Error::message(format!(
+            "canonical request: webhooksign: canonicalize URL authority: {error}"
+        ))
+    })?;
     let values = [
         (IRIS_SIGNATURE_VERSION, header_value(SIGNATURE_VERSION_V3)?),
         (IRIS_TIMESTAMP, header_value(timestamp)?),

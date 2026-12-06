@@ -1,6 +1,8 @@
 use serde::Deserialize;
 
-use super::{ValueScanner, decode, nullable, nullable_elements};
+use super::{
+    ValueScanner, decode, decode_str, decode_validated, nullable, nullable_elements, validate_bytes,
+};
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -47,8 +49,21 @@ fn decode_zero_fills_null_members_and_elements() {
             items: vec![1, 0, 3],
         }
     );
-    let sample: Sample = decode(br#"{"items":null}"#).expect("decode");
+    let sample: Sample = decode_str(r#"{"items":null}"#).expect("decode_str");
     assert_eq!(sample, Sample::default());
+    let raw: jsonv::RawJson = decode_str(r#"{"name":"ok","items":[2]}"#).expect("raw");
+    let validated: Sample = decode_validated(&raw).expect("decode_validated");
+    assert_eq!(
+        validated,
+        Sample {
+            name: "ok".to_owned(),
+            items: vec![2],
+        }
+    );
+    let array_raw: jsonv::RawJson = decode_str(r#"["a",[1]]"#).expect("raw array");
+    assert!(decode_validated::<Sample>(&array_raw).is_err());
+    assert!(validate_bytes(br#"{"ok":1}"#).is_ok());
+    assert!(validate_bytes(br#"{"ok":1,"ok":2}"#).is_err());
 }
 
 #[test]

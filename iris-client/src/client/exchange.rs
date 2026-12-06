@@ -19,14 +19,13 @@ use super::retry_after::parse_retry_after;
 use super::{Inner, PATH_HEALTH, PATH_READY};
 use crate::endpoint::BaseEndpoint;
 use crate::error::{
-    AUTH_EPOCH_MISMATCH_CODE, Error, HttpError, Sentinel, TransportError, redacted_url,
+    AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError, redacted_url,
 };
 use crate::hmac::{
     IRIS_BODY_SHA256, IRIS_NONCE, IRIS_SIGNATURE, IRIS_TIMESTAMP, TargetError, Transcript,
     canonical_request_target, hex,
 };
 use crate::json::{self, ValueScanner, is_space};
-use crate::redact::redact;
 use crate::transport::{Body, Incoming, Outgoing};
 
 pub const TYPED_RESPONSE_MAX_BYTES: usize = 16 << 20;
@@ -65,7 +64,7 @@ pub async fn bounded<T>(
 ) -> Result<T, Error> {
     tokio::time::timeout_at(deadline, future)
         .await
-        .unwrap_or_else(|_| Err(Error::sentinel(Sentinel::DeadlineExceeded)))
+        .unwrap_or_else(|_| Err(Error::from_kind(ErrorKind::DeadlineExceeded)))
 }
 
 pub fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
@@ -75,9 +74,8 @@ pub fn retry_after_of(headers: &HeaderMap) -> Option<Duration> {
         .and_then(|value| parse_retry_after(value, SystemTime::now()))
 }
 
-fn too_large(limit: usize) -> Error {
-    let sentinel = Error::sentinel(Sentinel::ResponseTooLarge);
-    Error::wrap(format!("{sentinel} (limit {limit} bytes)"), vec![sentinel])
+const fn too_large(limit: usize) -> ErrorKind {
+    ErrorKind::ResponseTooLarge { limit: Some(limit) }
 }
 
 fn origin(scheme: &str, authority: &str) -> String {
@@ -125,8 +123,7 @@ fn target_error(error: TargetError) -> Error {
     const PREFIX: &str = "sign iris request: sign request: canonical target";
     match error {
         TargetError::DuplicateQueryKey => {
-            let marker = Error::sentinel(Sentinel::DuplicateQueryKey);
-            Error::wrap(format!("{PREFIX}: {marker}"), vec![marker])
+            Error::from_kind(ErrorKind::DuplicateQueryKey).context(PREFIX)
         }
         TargetError::MalformedQuery => Error::caused(PREFIX, error),
     }
@@ -157,14 +154,10 @@ impl Inner {
         if !self.http1_probe_only || probe {
             return Ok(());
         }
-        let message = format!(
-            "{method} {}: {}",
-            redacted_url(path),
-            Sentinel::Http1ProbeOnly.text()
-        );
+        let message = format!("{method} {}", redacted_url(path));
         Err(Error::not_sent(
-            &message,
-            vec![Error::sentinel(Sentinel::Http1ProbeOnly)],
+            message,
+            Some(Error::from_kind(ErrorKind::Http1ProbeOnly)),
         ))
     }
 
@@ -209,16 +202,19 @@ impl Inner {
         deadline: Instant,
     ) -> Result<Incoming, Error> {
         let failure = |cause| {
-            Error::transport(TransportError {
-                op: call.op.to_owned(),
-                url: call.url.to_owned(),
-                idempotent: call.idempotent,
-                cause: Some(cause),
-            })
+            Error::transport(TransportError::new(
+                call.op,
+                call.url,
+                call.idempotent,
+                Some(cause),
+            ))
         };
-        let incoming = bounded(deadline, self.transport.send(&self.base, outgoing))
-            .await
-            .map_err(failure)?;
+        let incoming = bounded(
+            deadline,
+            self.transport.send(&self.base, outgoing, deadline),
+        )
+        .await
+        .map_err(failure)?;
         match redirect_refusal(&self.base, &incoming) {
             Some(refusal) => Err(failure(refusal)),
             None => Ok(incoming),
@@ -259,14 +255,23 @@ impl Inner {
         let read = read_first_value(&mut body, deadline).await;
         let value = decode_first_value(&read)
             .map_err(|error| decode_failure(call, error, read.failure.is_some()))?;
-        let drain_deadline = deadline.min(Instant::now() + SUCCESS_DRAIN_TIMEOUT.min(self.timeout));
-        let trailer = Trailer {
-            seen: read.buffer.len() - read.end.unwrap_or(read.buffer.len()),
+        let end = read.end.unwrap_or(read.buffer.len());
+        let head_trailer = &read.buffer[end..];
+        let mut trailer = Trailer {
+            seen: head_trailer.len(),
             total: read.buffer.len(),
         };
         trailer
-            .check(&read.buffer[read.buffer.len() - trailer.seen..])
+            .check(head_trailer)
             .map_err(|error| trailer_failure(call, error))?;
+        if !read.uncopied.is_empty() {
+            trailer.seen += read.uncopied.len();
+            trailer.total += read.uncopied.len();
+            trailer
+                .check(&read.uncopied)
+                .map_err(|error| trailer_failure(call, error))?;
+        }
+        let drain_deadline = deadline.min(Instant::now() + SUCCESS_DRAIN_TIMEOUT.min(self.timeout));
         drain(&mut body, trailer, drain_deadline, deadline)
             .await
             .map_err(|error| trailer_failure(call, error))?;
@@ -285,7 +290,7 @@ impl Inner {
         let outgoing = self
             .sign(&prepared, deadline)
             .await
-            .map_err(|error| error.context(&format!("get {}", redacted_url(path))))?;
+            .map_err(|error| error.context(format!("get {}", redacted_url(path))))?;
         let url = redacted_url(&format!("{}{path}", self.base.as_str()));
         let call = Call {
             prepared: &prepared,
@@ -311,7 +316,7 @@ impl Inner {
         let outgoing = self
             .sign(prepared, deadline)
             .await
-            .map_err(|error| error.context(&format!("post {}", prepared.path)))?;
+            .map_err(|error| error.context(format!("post {}", prepared.path)))?;
         let call = Call {
             prepared,
             op: "post",
@@ -336,7 +341,7 @@ impl Inner {
         let outgoing = self
             .sign(prepared, deadline)
             .await
-            .map_err(|error| error.context(&format!("post {path}")))?;
+            .map_err(|error| error.context(format!("post {path}")))?;
         let call = Call {
             prepared,
             op: "post",
@@ -354,22 +359,22 @@ impl Inner {
             .await
             .map_err(|error| match error {
                 ReadError::TooLarge { .. } => {
-                    too_large(STRICT_RESPONSE_MAX_BYTES).context(&context)
+                    Error::from_kind(too_large(STRICT_RESPONSE_MAX_BYTES)).context(&context)
                 }
                 ReadError::Body(error) => {
                     unknown_outcome(&call, error.context("read body").context(&context))
                 }
             })?;
-        json::decode(&payload).map_err(|error| Error::caused(context, error))
+        json::decode(&payload).map_err(|error| error.context(context))
     }
 }
 
 fn response_failure(call: &Call<'_>, failure: HttpError) -> Error {
-    Error::http(failure).context(&format!("{} {}", call.op, redacted_url(call.path)))
+    Error::http(failure).context(format!("{} {}", call.op, redacted_url(call.path)))
 }
 
 fn decode_failure(call: &Call<'_>, error: Error, interrupted: bool) -> Error {
-    let error = error.context(&format!("decode {} response", redacted_url(call.path)));
+    let error = error.context(format!("decode {} response", redacted_url(call.path)));
     if call.op == "post" || interrupted {
         return unknown_outcome(call, error);
     }
@@ -377,12 +382,12 @@ fn decode_failure(call: &Call<'_>, error: Error, interrupted: bool) -> Error {
 }
 
 fn unknown_outcome(call: &Call<'_>, cause: Error) -> Error {
-    Error::transport(TransportError {
-        op: call.op.to_owned(),
-        url: call.path.to_owned(),
-        idempotent: call.idempotent,
-        cause: Some(cause),
-    })
+    Error::transport(TransportError::new(
+        call.op,
+        call.path,
+        call.idempotent,
+        Some(cause),
+    ))
 }
 
 fn trailer_failure(call: &Call<'_>, error: Error) -> Error {
@@ -392,33 +397,48 @@ fn trailer_failure(call: &Call<'_>, error: Error) -> Error {
 struct FirstValue {
     buffer: Vec<u8>,
     end: Option<usize>,
+    uncopied: Bytes,
     failure: Option<Error>,
+}
+
+fn initial_capacity(body: &Body) -> usize {
+    let lower = http_body::Body::size_hint(body).lower();
+    usize::try_from(lower)
+        .unwrap_or(TYPED_RESPONSE_MAX_BYTES)
+        .min(TYPED_RESPONSE_MAX_BYTES)
 }
 
 async fn read_first_value(body: &mut Body, deadline: Instant) -> FirstValue {
     let mut scanner = ValueScanner::default();
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(initial_capacity(body));
     loop {
-        if let Some(end) = scanner.feed(&buffer) {
-            return FirstValue {
-                buffer,
-                end: Some(end),
-                failure: None,
-            };
-        }
-        if buffer.len() > TYPED_RESPONSE_MAX_BYTES {
-            return FirstValue {
-                buffer,
-                end: None,
-                failure: None,
-            };
-        }
         match bounded(deadline, body.next()).await {
-            Ok(Some(chunk)) => append_capped(&mut buffer, &chunk, TYPED_RESPONSE_MAX_BYTES),
+            Ok(Some(chunk)) => {
+                let prev = buffer.len();
+                append_capped(&mut buffer, &chunk, TYPED_RESPONSE_MAX_BYTES);
+                let copied = buffer.len() - prev;
+                if let Some(end) = scanner.feed(&buffer) {
+                    return FirstValue {
+                        buffer,
+                        end: Some(end),
+                        uncopied: chunk.slice(copied..),
+                        failure: None,
+                    };
+                }
+                if buffer.len() > TYPED_RESPONSE_MAX_BYTES {
+                    return FirstValue {
+                        buffer,
+                        end: None,
+                        uncopied: Bytes::new(),
+                        failure: None,
+                    };
+                }
+            }
             Ok(None) => {
                 return FirstValue {
+                    end: scanner.feed(&buffer),
                     buffer,
-                    end: None,
+                    uncopied: Bytes::new(),
                     failure: None,
                 };
             }
@@ -426,6 +446,7 @@ async fn read_first_value(body: &mut Body, deadline: Instant) -> FirstValue {
                 return FirstValue {
                     buffer,
                     end: None,
+                    uncopied: Bytes::new(),
                     failure: Some(error),
                 };
             }
@@ -437,11 +458,11 @@ fn decode_first_value<T: DeserializeOwned>(read: &FirstValue) -> Result<T, Error
     if let Some(error) = &read.failure {
         return Err(error.clone());
     }
-    if read.buffer.len() > TYPED_RESPONSE_MAX_BYTES {
-        return Err(too_large(TYPED_RESPONSE_MAX_BYTES));
+    let value_len = read.end.unwrap_or(read.buffer.len());
+    if value_len > TYPED_RESPONSE_MAX_BYTES {
+        return Err(Error::from_kind(too_large(TYPED_RESPONSE_MAX_BYTES)));
     }
-    let value = &read.buffer[..read.end.unwrap_or(read.buffer.len())];
-    json::decode(value).map_err(Error::foreign)
+    json::decode(&read.buffer[..value_len])
 }
 
 #[derive(Clone, Copy)]
@@ -452,14 +473,14 @@ struct Trailer {
 
 impl Trailer {
     fn check(self, latest: &[u8]) -> Result<(), Error> {
+        if !latest.iter().all(|byte| is_space(*byte)) {
+            return Err(Error::from_kind(ErrorKind::UnexpectedResponseBytes));
+        }
         if self.seen > TRAILER_MAX_BYTES {
-            return Err(too_large(TRAILER_MAX_BYTES));
+            return Err(Error::from_kind(too_large(TRAILER_MAX_BYTES)));
         }
         if self.total > TYPED_RESPONSE_MAX_BYTES {
-            return Err(too_large(TYPED_RESPONSE_MAX_BYTES));
-        }
-        if !latest.iter().all(|byte| is_space(*byte)) {
-            return Err(Error::sentinel(Sentinel::UnexpectedResponseBytes));
+            return Err(Error::from_kind(too_large(TYPED_RESPONSE_MAX_BYTES)));
         }
         Ok(())
     }
@@ -477,10 +498,10 @@ async fn drain(
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(error)) => return Err(error.context("read response trailer")),
             Err(_) if drain_deadline >= deadline => {
-                let cause = Error::sentinel(Sentinel::DeadlineExceeded);
+                let cause = Error::from_kind(ErrorKind::DeadlineExceeded);
                 return Err(cause.context("drain response trailer"));
             }
-            Err(_) => return Err(Error::sentinel(Sentinel::ResponseDrainTimeout)),
+            Err(_) => return Err(Error::from_kind(ErrorKind::ResponseDrainTimeout)),
         };
         trailer.seen += chunk.len();
         trailer.total += chunk.len();
@@ -501,7 +522,11 @@ pub(super) async fn read_capped(
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
     tokio::time::timeout_at(deadline, httputil::read_limited(body, limit))
         .await
-        .unwrap_or_else(|_| Err(ReadError::Body(Error::sentinel(Sentinel::DeadlineExceeded))))
+        .unwrap_or_else(|_| {
+            Err(ReadError::Body(Error::from_kind(
+                ErrorKind::DeadlineExceeded,
+            )))
+        })
 }
 
 #[derive(Deserialize)]
@@ -529,7 +554,9 @@ pub fn truncate_error_body(payload: &[u8]) -> String {
         Some(cut) if payload.len() > ERROR_BODY_MAX => whole_characters(cut),
         _ => payload,
     };
-    redact(&String::from_utf8_lossy(kept)).trim().to_owned()
+    crate::redact::redact(&String::from_utf8_lossy(kept))
+        .trim()
+        .to_owned()
 }
 
 fn whole_characters(cut: &[u8]) -> &[u8] {
@@ -547,16 +574,28 @@ pub enum ErrorBody {
     Partial(Vec<u8>),
 }
 
-pub async fn read_error_body(body: &mut Body, deadline: Instant) -> ErrorBody {
+impl ErrorBody {
+    pub(super) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Complete(bytes) | Self::Partial(bytes) => bytes,
+        }
+    }
+}
+
+pub(super) async fn read_error_body_capped(
+    body: &mut Body,
+    deadline: Instant,
+    limit: usize,
+) -> ErrorBody {
     let mut payload = Vec::new();
-    while payload.len() <= ERROR_BODY_PARSE_MAX {
+    while payload.len() <= limit {
         match bounded(deadline, body.next()).await {
-            Ok(Some(chunk)) => append_capped(&mut payload, &chunk, ERROR_BODY_PARSE_MAX),
+            Ok(Some(chunk)) => append_capped(&mut payload, &chunk, limit),
             Ok(None) => return ErrorBody::Complete(payload),
             Err(_) => break,
         }
     }
-    payload.truncate(ERROR_BODY_PARSE_MAX + 1);
+    payload.truncate(limit + 1);
     ErrorBody::Partial(payload)
 }
 
@@ -566,18 +605,15 @@ pub async fn read_error_response(
     deadline: Instant,
 ) -> HttpError {
     let retry_after = retry_after_of(&incoming.headers);
-    let (payload, code) = match read_error_body(&mut incoming.body, deadline).await {
-        ErrorBody::Complete(payload) => {
-            let code = parse_http_error_code(&payload);
-            (payload, code)
-        }
-        ErrorBody::Partial(payload) => (payload, None),
-    };
-    HttpError {
-        status: incoming.status,
-        url: path.to_owned(),
-        retry_after,
-        body: truncate_error_body(&payload),
-        code,
-    }
+    let (payload, code) =
+        match read_error_body_capped(&mut incoming.body, deadline, ERROR_BODY_PARSE_MAX).await {
+            ErrorBody::Complete(payload) => {
+                let code = parse_http_error_code(&payload);
+                (payload, code)
+            }
+            ErrorBody::Partial(payload) => (payload, None),
+        };
+    HttpError::new(incoming.status, path, &truncate_error_body(&payload))
+        .with_retry_after(retry_after)
+        .with_code(code)
 }

@@ -4,7 +4,7 @@ mod tests;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::uri::{Authority, PathAndQuery};
-use http::{HeaderMap, HeaderName, HeaderValue, Uri, Version, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Uri, header};
 
 use crate::hmac::{
     IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION,
@@ -60,7 +60,7 @@ pub(super) fn has_signature_headers(headers: &HeaderMap) -> bool {
         &IRIS_SIGNATURE_VERSION,
     ]
     .into_iter()
-    .any(|name| headers.get(name).is_some_and(|value| !value.is_empty()))
+    .any(|name| headers.get_all(name).iter().any(|value| !value.is_empty()))
 }
 
 pub(super) fn unique_value<'a>(headers: &'a HeaderMap, name: &HeaderName) -> &'a str {
@@ -106,11 +106,7 @@ pub(super) fn request_target(uri: &Uri) -> &str {
     uri.path_and_query().map_or("/", PathAndQuery::as_str)
 }
 
-pub(super) fn request_authority<'a>(
-    uri: &'a Uri,
-    version: Version,
-    headers: &'a HeaderMap,
-) -> Option<&'a str> {
+pub(super) fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = hosts.next();
     if hosts.next().is_some() {
@@ -124,13 +120,7 @@ pub(super) fn request_authority<'a>(
         return host;
     };
     match host {
-        Some(host)
-            if !host.is_empty()
-                && version >= Version::HTTP_2
-                && !same_authority(authority, host) =>
-        {
-            None
-        }
+        Some(host) if !host.is_empty() && !same_authority(authority, host) => None,
         _ => Some(authority),
     }
 }

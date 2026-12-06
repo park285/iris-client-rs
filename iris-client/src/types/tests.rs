@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
+use bytes::Bytes;
+
 use super::{
     MediaChunkResponse, MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent,
     MentionUserId, NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest,
-    ReplyAcceptedResponse, ReplyMention, ReplyRequest, ReplyStatusSnapshot, RoomListResponse,
-    StatsResponse,
+    ReplyAcceptedResponse, ReplyFile, ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest,
+    ReplyState, ReplyStatusSnapshot, RoomListResponse, StatsResponse,
 };
 use crate::json::decode;
+use crate::mime::MediaContentType;
 
 fn text_request<'a>(
     client_request_id: Option<&'a str>,
@@ -49,27 +52,39 @@ fn reply_request_json_encodes_numeric_and_text_mentions() {
     let mut request = text_request(None, None);
     request.data = "@홍길동 hello";
     request.mentions = vec![
-        ReplyMention {
-            user_id: MentionUserId::Number(123_456_789),
-            nickname: "홍길동".to_owned(),
-            ..ReplyMention::default()
-        },
-        ReplyMention {
-            user_id: MentionUserId::Number(987_654_321),
-            at: vec![1],
-            len: 3,
-            ..ReplyMention::default()
-        },
-        ReplyMention {
-            user_id: MentionUserId::Text("talk-text-id".to_owned()),
-            nickname: "홍길동".to_owned(),
-            ..ReplyMention::default()
-        },
+        ReplyMention::by_nickname(MentionUserId::Number(123_456_789), "홍길동").expect("mention"),
+        ReplyMention::by_range(
+            MentionUserId::Number(987_654_321),
+            vec![NonZeroU32::new(1).expect("nz")],
+            NonZeroU32::new(3).expect("nz"),
+        )
+        .expect("range"),
+        ReplyMention::by_nickname(MentionUserId::Text("talk-text-id".to_owned()), "홍길동")
+            .expect("text mention"),
     ];
     assert_eq!(
         serde_json::to_string(&request).expect("encode"),
         r#"{"type":"text","room":"room-a","data":"@홍길동 hello","mentions":[{"userId":123456789,"nickname":"홍길동"},{"userId":987654321,"at":[1],"len":3},{"userId":"talk-text-id","nickname":"홍길동"}]}"#
     );
+}
+
+#[test]
+fn reply_mention_rejects_invalid_combinations_at_construction() {
+    let at = vec![NonZeroU32::new(1).expect("nz")];
+    assert!(ReplyMention::new(MentionUserId::Number(1), "", at.clone(), None).is_err());
+    assert!(
+        ReplyMention::new(
+            MentionUserId::Number(1),
+            "nick",
+            Vec::new(),
+            NonZeroU32::new(2),
+        )
+        .is_err()
+    );
+    assert!(ReplyMention::new(MentionUserId::Number(1), " ", Vec::new(), None).is_err());
+    assert!(ReplyMention::by_nickname(MentionUserId::Number(0), "nick").is_err());
+    assert!(ReplyMention::by_nickname(MentionUserId::Text(" ".to_owned()), "nick").is_err());
+    assert!(ReplyMention::new(MentionUserId::Number(1), "nick", at, None).is_err());
 }
 
 #[test]
@@ -116,7 +131,7 @@ fn media_metadata_json_keeps_manifest_shape() {
 }
 
 #[test]
-fn reply_accepted_response_decodes() {
+fn reply_accepted_response_requires_core_fields() {
     let accepted: ReplyAcceptedResponse = decode(
         br#"{"success":true,"delivery":"async","requestId":"req-001","room":"room-a","type":"text"}"#,
     )
@@ -125,15 +140,36 @@ fn reply_accepted_response_decodes() {
     assert_eq!(accepted.delivery, "async");
     assert_eq!(accepted.request_id, "req-001");
     assert_eq!(accepted.kind, "text");
+
+    let minimal: ReplyAcceptedResponse =
+        decode(br#"{"success":true,"requestId":"req-002"}"#).expect("minimal");
+    assert!(minimal.success && minimal.request_id == "req-002");
+
+    for invalid in [
+        br"{}".as_slice(),
+        br#"{"success":true}"#,
+        br#"{"requestId":"req-001"}"#,
+        br#"{"success":null,"requestId":"req-001"}"#,
+        br#"{"success":true,"requestId":null}"#,
+    ] {
+        assert!(
+            decode::<ReplyAcceptedResponse>(invalid).is_err(),
+            "{}",
+            String::from_utf8_lossy(invalid)
+        );
+    }
 }
 
 #[test]
-fn reply_status_snapshot_decodes_optional_detail() {
+fn reply_status_snapshot_decodes_typed_state_and_optional_detail() {
     let unknown: ReplyStatusSnapshot = decode(
         br#"{"requestId":"req-001","state":"outcome_unknown","updatedAtEpochMs":1711612800000,"detail":"external send outcome is unknown; automatic replay disabled"}"#,
     )
     .expect("decode");
-    assert_eq!(unknown.state, "outcome_unknown");
+    assert_eq!(
+        unknown.state,
+        ReplyState::Unknown("outcome_unknown".to_owned())
+    );
     assert_eq!(unknown.updated_at_epoch_ms, 1_711_612_800_000);
     assert_eq!(
         unknown.detail.as_deref(),
@@ -143,7 +179,31 @@ fn reply_status_snapshot_decodes_optional_detail() {
         br#"{"requestId":"req-002","state":"handoff_completed","updatedAtEpochMs":1711612800000}"#,
     )
     .expect("decode");
+    assert_eq!(completed.state, ReplyState::HandoffCompleted);
     assert_eq!(completed.detail, None);
+    assert_known_reply_states_decode();
+}
+
+fn assert_known_reply_states_decode() {
+    let queued: ReplyStatusSnapshot = decode(br#"{"state":"queued"}"#).expect("queued");
+    assert_eq!(queued.state, ReplyState::Queued);
+    let sending: ReplyStatusSnapshot = decode(br#"{"state":"sending"}"#).expect("sending");
+    assert_eq!(sending.state, ReplyState::InFlight);
+    let failed: ReplyStatusSnapshot = decode(br#"{"state":"failed"}"#).expect("failed");
+    assert_eq!(failed.state, ReplyState::Failed);
+}
+
+#[test]
+fn reply_payload_and_file_enforce_valid_construction() {
+    let file = ReplyFile::new("note.txt", "TEXT/Plain", Bytes::from_static(b"hi")).expect("file");
+    assert_eq!(file.content_type().as_str(), "text/plain");
+    let _meta = ReplyMeta::new()
+        .with_client_request_id("req-12345678")
+        .with_thread_id("42");
+    let png = MediaContentType::try_from("image/png").expect("mime");
+    let payload = ReplyPayload::image(Bytes::from_static(b"data"), Some(png));
+    assert_eq!(payload.kind_str(), "image");
+    assert_eq!(ReplyPayload::file(&file).kind_str(), "file");
 }
 
 #[test]
@@ -217,11 +277,7 @@ fn nickname_history_search_response_decodes() {
 
 #[test]
 fn recent_messages_request_omits_empty_filters() {
-    let request = QueryRecentMessagesRequest {
-        chat_id: 1,
-        limit: NonZeroU32::new(50),
-        ..QueryRecentMessagesRequest::default()
-    };
+    let request = QueryRecentMessagesRequest::new(1).with_limit(NonZeroU32::new(50).expect("nz"));
     assert_eq!(
         serde_json::to_string(&request).expect("encode"),
         r#"{"chatId":1,"limit":50}"#
