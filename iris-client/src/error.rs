@@ -50,6 +50,27 @@ impl Sentinel {
             Self::Closed => "iris: client is closed",
         }
     }
+
+    const fn blocks_transport_retry(self) -> bool {
+        match self {
+            Self::Permanent
+            | Self::AuthFailed
+            | Self::H3EgressDenied
+            | Self::ResponseTooLarge
+            | Self::UnexpectedResponseBytes
+            | Self::ReplyStatusIdentityMismatch
+            | Self::Http1ProbeOnly
+            | Self::DuplicateQueryKey
+            | Self::MissingH3CaCertFile
+            | Self::Closed => true,
+            Self::Retryable
+            | Self::RateLimited
+            | Self::Transport
+            | Self::NotSent
+            | Self::ResponseDrainTimeout
+            | Self::DeadlineExceeded => false,
+        }
+    }
 }
 
 pub const HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH: &str =
@@ -133,9 +154,10 @@ impl TransportError {
             Sentinel::Permanent => cause_is(Sentinel::ReplyStatusIdentityMismatch),
             Sentinel::Retryable => {
                 (not_sent || self.idempotent)
-                    && !cause_is(Sentinel::H3EgressDenied)
-                    && !cause_is(Sentinel::ResponseTooLarge)
-                    && !cause_is(Sentinel::ReplyStatusIdentityMismatch)
+                    && !self
+                        .cause
+                        .as_ref()
+                        .is_some_and(Error::blocks_transport_retry)
             }
             _ => false,
         }
@@ -263,6 +285,9 @@ impl Error {
     }
 
     pub(crate) fn is(&self, target: Sentinel) -> bool {
+        if target == Sentinel::Retryable && self.blocks_transport_retry() {
+            return false;
+        }
         let matched = match &*self.node {
             Node::Sentinel(sentinel) => *sentinel == target,
             Node::Http(error) => error.is(target),
@@ -274,6 +299,20 @@ impl Error {
             | Node::Context { .. } => false,
         };
         matched || self.children().iter().any(|child| child.is(target))
+    }
+
+    fn blocks_transport_retry(&self) -> bool {
+        let blocked = match &*self.node {
+            Node::Sentinel(sentinel) => sentinel.blocks_transport_retry(),
+            Node::Http(error) => !error.is(Sentinel::Retryable),
+            Node::Transport(error) => error.is(Sentinel::Permanent),
+            Node::Message(_)
+            | Node::Caused { .. }
+            | Node::Foreign(_)
+            | Node::Wrap { .. }
+            | Node::Context { .. } => false,
+        };
+        blocked || self.children().iter().any(Self::blocks_transport_retry)
     }
 
     fn children(&self) -> &[Self] {
@@ -290,7 +329,7 @@ impl Error {
     }
 
     pub fn is_retryable(&self) -> bool {
-        self.is(Sentinel::Retryable) && !self.is_closed()
+        self.is(Sentinel::Retryable)
     }
 
     pub fn is_closed(&self) -> bool {
