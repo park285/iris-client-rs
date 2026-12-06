@@ -6,7 +6,9 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/park285/iris-client-rs"
+readme = "README.md"
+publish = true
 
 [workspace.dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
@@ -20,9 +22,9 @@ http-body-util = "0.1.5"
 httpdate = "1.0.3"
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
-httputil = { git = "https://github.com/park285/shared-rs.git", rev = "fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2" }
-iris-h3 = { git = "https://github.com/park285/shared-rs.git", rev = "fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2" }
-jsonv = { git = "https://github.com/park285/shared-rs.git", rev = "fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2" }
+httputil = { package = "iris-shared-httputil", version = "0.1.0" }
+iris-h3 = { package = "iris-shared-h3", version = "0.1.0" }
+jsonv = { package = "iris-shared-jsonv", version = "0.1.0" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
