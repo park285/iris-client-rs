@@ -4,11 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use iris_h3::CanonicalIp;
+
 use super::peer::{authority, serve_h3};
 use super::support::{EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Reply, Server, TOKEN, Turn, success_for};
-use crate::client::{Client, SendOptions};
-use crate::error::{Sentinel, chain_text};
+use crate::client::Client;
+use crate::error::{Error, ErrorKind, TransportError, chain_text};
 use crate::transport::{DialGuard, GuardError, GuardFuture};
+use crate::types::TextOptions;
 
 #[derive(Clone, Default)]
 struct Recording {
@@ -33,7 +36,8 @@ impl Recording {
 }
 
 impl DialGuard for Recording {
-    fn check(&self, address: IpAddr) -> GuardFuture<'_> {
+    fn check(&self, ip: CanonicalIp) -> GuardFuture<'_> {
+        let address = ip.as_ip();
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -50,7 +54,7 @@ impl DialGuard for Recording {
 struct Stalled;
 
 impl DialGuard for Stalled {
-    fn check(&self, _: IpAddr) -> GuardFuture<'_> {
+    fn check(&self, _: CanonicalIp) -> GuardFuture<'_> {
         Box::pin(std::future::pending())
     }
 }
@@ -68,10 +72,7 @@ async fn a_guard_past_the_deadline_is_classified_like_go() {
         .expect("client");
     let ping = client.ping().await.expect_err("ping deadline");
     assert!(ping.is_transport() && !ping.is_not_sent(), "{ping}");
-    let options = SendOptions {
-        client_request_id: Some("chatbotrs:log-43:reply-v1".to_owned()),
-        ..SendOptions::default()
-    };
+    let options = TextOptions::new().with_client_request_id("chatbotrs:log-43:reply-v1");
     let reply = client
         .send_message("room-a", "hello", &options)
         .await
@@ -83,11 +84,11 @@ async fn a_guard_past_the_deadline_is_classified_like_go() {
 struct FirstDialOnly(AtomicBool);
 
 impl DialGuard for FirstDialOnly {
-    fn check(&self, address: IpAddr) -> GuardFuture<'_> {
+    fn check(&self, ip: CanonicalIp) -> GuardFuture<'_> {
         if self.0.swap(true, Ordering::SeqCst) {
             return Box::pin(std::future::pending());
         }
-        let outcome: Result<(), GuardError> = if address.is_loopback() {
+        let outcome: Result<(), GuardError> = if ip.as_ip().is_loopback() {
             Ok(())
         } else {
             Err("blocked".into())
@@ -163,10 +164,7 @@ fn rotating_h3(turn: &Turn) -> Reply {
 #[tokio::test]
 async fn epoch_refresh_resigns_over_h3() {
     let server = serve_h3(|turn| ready(rotating_h3(&turn)));
-    let options = SendOptions {
-        client_request_id: Some("h3-epoch-id".to_owned()),
-        ..SendOptions::default()
-    };
+    let options = TextOptions::new().with_client_request_id("h3-epoch-id");
     server
         .client()
         .send_message("room-a", "hello", &options)
@@ -192,16 +190,13 @@ async fn guard_denial_is_not_sent_and_not_retried() {
         .h3_dial_guard(guard.clone())
         .build()
         .expect("client");
-    let options = SendOptions {
-        client_request_id: Some("chatbotrs:log-42:reply-v1".to_owned()),
-        ..SendOptions::default()
-    };
+    let options = TextOptions::new().with_client_request_id("chatbotrs:log-42:reply-v1");
     let error = client
         .send_message("room-a", "hello", &options)
         .await
         .expect_err("denied");
     assert!(
-        error.is_not_sent() && error.is(Sentinel::H3EgressDenied),
+        error.is_not_sent() && error.is_h3_egress_denied(),
         "{error}"
     );
     assert!(chain_text(&error).contains("blocked"), "{error}");
@@ -216,22 +211,34 @@ async fn guard_denial_is_not_sent_and_not_retried() {
 }
 
 #[tokio::test]
-async fn a_guarded_lookup_failure_is_not_sent() {
+async fn lookup_failure_is_not_sent_with_and_without_guard() {
     let ca = authority();
     let guard = Recording::default();
-    let client = Client::builder()
+    let guarded = Client::builder()
         .base_url("https://iris.invalid:443")
         .bot_token(TOKEN)
         .h3_ca_cert_file(&ca.ca_file)
         .h3_dial_guard(guard.clone())
         .build()
         .expect("client");
-    let error = client.get_rooms().await.expect_err("lookup");
+    let error = guarded.get_rooms().await.expect_err("lookup");
     assert!(
         error.is_not_sent() && chain_text(&error).contains("resolve h3 dial addr"),
         "{error}"
     );
     assert_eq!(guard.seen().len(), 0);
+
+    let unguarded = Client::builder()
+        .base_url("https://iris.invalid:443")
+        .bot_token(TOKEN)
+        .h3_ca_cert_file(&ca.ca_file)
+        .build()
+        .expect("client");
+    let error = unguarded.get_rooms().await.expect_err("lookup");
+    assert!(
+        error.is_not_sent() && chain_text(&error).contains("resolve h3 dial addr"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -248,7 +255,7 @@ async fn unspecified_addresses_are_rejected_before_the_guard() {
             .expect("client");
         let error = client.get_rooms().await.expect_err("unspecified");
         assert!(
-            error.is_not_sent() && error.is(Sentinel::H3EgressDenied),
+            error.is_not_sent() && error.is_h3_egress_denied(),
             "{error}"
         );
         assert_eq!(guard.seen().len(), 0, "{base}");
@@ -280,7 +287,13 @@ async fn stalled_h3_response_drain_is_time_bounded() {
         started.elapsed()
     );
     assert!(
-        error.is(Sentinel::ResponseDrainTimeout) && error.is_transport(),
+        matches!(
+            error
+                .transport_error()
+                .and_then(TransportError::cause)
+                .map(Error::kind),
+            Some(ErrorKind::ResponseDrainTimeout)
+        ) && error.is_transport(),
         "{error}"
     );
 }
@@ -296,7 +309,7 @@ async fn connection_is_reused_until_close_and_refused_after() {
     let error = client.ping().await.expect_err("ping after close");
     assert!(error.is_transport() && !error.is_not_sent(), "{error}");
     let reply = client
-        .send_message("room-a", "hello", &SendOptions::default())
+        .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("reply after close");
     assert!(reply.is_not_sent(), "{reply}");
@@ -313,10 +326,7 @@ async fn a_reply_after_close_is_closed_and_not_retryable() {
         })
     });
     let client = server.client();
-    let options = SendOptions {
-        client_request_id: Some("closed-client-reply".to_owned()),
-        ..SendOptions::default()
-    };
+    let options = TextOptions::new().with_client_request_id("closed-client-reply");
     client
         .send_message("room-a", "hello", &options)
         .await

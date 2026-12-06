@@ -1,12 +1,21 @@
+mod media;
+mod reply;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-use crate::json::{is_zero, nullable};
+pub use self::media::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
+pub use self::reply::{
+    FileOptions, ImageOptions, MentionUserId, ReplyAcceptedResponse, ReplyFile, ReplyMention,
+    ReplyMeta, ReplyPayload, ReplyState, ReplyStatusSnapshot, TextOptions,
+};
+pub use self::reply::{MediaMetadata, PartSpec, ReplyRequest};
+use crate::error::Error;
+use crate::json::nullable;
 
 #[expect(
     clippy::ref_option,
@@ -16,130 +25,9 @@ fn is_empty_text(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(str::is_empty)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MentionUserId {
-    Text(String),
-    Number(i64),
-}
-
-impl Default for MentionUserId {
-    fn default() -> Self {
-        Self::Text(String::new())
-    }
-}
-
-impl MentionUserId {
-    pub(crate) fn normalized(&self) -> Result<Self, String> {
-        match self {
-            Self::Text(text) if text.trim().is_empty() => {
-                Err("iris: mention userId must not be blank".to_owned())
-            }
-            Self::Text(text) => Ok(Self::Text(text.trim().to_owned())),
-            Self::Number(number) if *number <= 0 => Err(format!(
-                "iris: mention userId must be positive, got {number}"
-            )),
-            Self::Number(number) => Ok(Self::Number(*number)),
-        }
-    }
-}
-
-impl Serialize for MentionUserId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(text) => serializer.serialize_str(text),
-            Self::Number(number) => serializer.serialize_i64(*number),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReplyMention {
-    pub user_id: MentionUserId,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub nickname: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub at: Vec<i64>,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub len: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReplyRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_request_id: Option<&'a str>,
-    #[serde(rename = "type")]
-    pub kind: &'a str,
-    pub room: &'a str,
-    pub data: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub mentions: Vec<ReplyMention>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PartSpec<'a> {
-    pub index: usize,
-    pub sha256_hex: String,
-    pub byte_length: usize,
-    pub content_type: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_name: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaMetadata<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_request_id: Option<&'a str>,
-    #[serde(rename = "type")]
-    pub kind: &'a str,
-    pub room: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<PartSpec<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<PartSpec<'a>>>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct ReplyAcceptedResponse {
-    #[serde(deserialize_with = "nullable")]
-    pub success: bool,
-    #[serde(deserialize_with = "nullable")]
-    pub delivery: String,
-    #[serde(deserialize_with = "nullable")]
-    pub request_id: String,
-    #[serde(deserialize_with = "nullable")]
-    pub room: String,
-    #[serde(rename = "type", deserialize_with = "nullable")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duplicate: Option<bool>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ReplyStatusSnapshot {
-    #[serde(deserialize_with = "nullable")]
-    pub request_id: String,
-    #[serde(deserialize_with = "nullable")]
-    pub state: String,
-    #[serde(deserialize_with = "nullable")]
-    pub updated_at_epoch_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct RoomListResponse {
     #[serde(deserialize_with = "nullable")]
     pub rooms: Vec<RoomSummary>,
@@ -147,6 +35,7 @@ pub struct RoomListResponse {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct RoomSummary {
     #[serde(deserialize_with = "nullable")]
     pub chat_id: i64,
@@ -170,6 +59,7 @@ pub struct RoomSummary {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct MemberListResponse {
     #[serde(deserialize_with = "nullable")]
     pub chat_id: i64,
@@ -183,6 +73,7 @@ pub struct MemberListResponse {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct MemberInfo {
     #[serde(deserialize_with = "nullable")]
     pub user_id: i64,
@@ -202,6 +93,7 @@ pub struct MemberInfo {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct StatsResponse {
     #[serde(deserialize_with = "nullable")]
     pub chat_id: i64,
@@ -217,6 +109,7 @@ pub struct StatsResponse {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct PeriodRange {
     #[serde(deserialize_with = "nullable")]
     pub from: i64,
@@ -226,6 +119,7 @@ pub struct PeriodRange {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct MemberStats {
     #[serde(deserialize_with = "nullable")]
     pub user_id: i64,
@@ -241,6 +135,7 @@ pub struct MemberStats {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct QueryMemberStatsRequest {
     pub chat_id: i64,
     #[serde(skip_serializing_if = "is_empty_text")]
@@ -251,8 +146,38 @@ pub struct QueryMemberStatsRequest {
     pub min_messages: Option<NonZeroU32>,
 }
 
+impl QueryMemberStatsRequest {
+    pub const fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            period: None,
+            limit: None,
+            min_messages: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_period(mut self, period: impl Into<String>) -> Self {
+        self.period = Some(period.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_limit(mut self, limit: NonZeroU32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_min_messages(mut self, min_messages: NonZeroU32) -> Self {
+        self.min_messages = Some(min_messages);
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct QueryRecentMessagesRequest {
     pub chat_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,8 +196,66 @@ pub struct QueryRecentMessagesRequest {
     pub chat_log_ids: Vec<String>,
 }
 
+impl QueryRecentMessagesRequest {
+    pub const fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            limit: None,
+            after_id: None,
+            before_id: None,
+            since_created_at: None,
+            until_created_at: None,
+            thread_id: None,
+            chat_log_ids: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_limit(mut self, limit: NonZeroU32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_after_id(mut self, after_id: i64) -> Self {
+        self.after_id = Some(after_id);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_before_id(mut self, before_id: i64) -> Self {
+        self.before_id = Some(before_id);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_since_created_at(mut self, since_created_at: i64) -> Self {
+        self.since_created_at = Some(since_created_at);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_until_created_at(mut self, until_created_at: i64) -> Self {
+        self.until_created_at = Some(until_created_at);
+        self
+    }
+
+    #[must_use]
+    pub fn with_thread_id(mut self, thread_id: impl Into<String>) -> Self {
+        self.thread_id = Some(thread_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_chat_log_ids(mut self, chat_log_ids: Vec<String>) -> Self {
+        self.chat_log_ids = chat_log_ids;
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct RecentMessagesResponse {
     #[serde(deserialize_with = "nullable")]
     pub chat_id: i64,
@@ -282,6 +265,7 @@ pub struct RecentMessagesResponse {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct RecentMessage {
     #[serde(deserialize_with = "nullable")]
     pub sequence_id: i64,
@@ -306,6 +290,7 @@ pub struct RecentMessage {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct RoomEventRecord {
     #[serde(deserialize_with = "nullable")]
     pub id: i64,
@@ -325,6 +310,7 @@ pub const EVENT_TYPE_MEMBER_NICKNAME_UPDATED: &str = "member_nickname_updated";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct MemberNicknameUpdatedEvent {
     #[serde(rename = "type", deserialize_with = "nullable")]
     pub kind: String,
@@ -354,13 +340,14 @@ pub struct MemberNicknameUpdatedEvent {
 }
 
 impl MemberNicknameUpdatedEvent {
-    pub fn decode(payload: &[u8]) -> Result<Self, serde_json::Error> {
+    pub fn decode(payload: &[u8]) -> Result<Self, Error> {
         crate::json::decode(payload)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct NicknameHistorySearchResponse {
     #[serde(deserialize_with = "nullable")]
     pub complete: bool,
@@ -376,6 +363,7 @@ pub struct NicknameHistorySearchResponse {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct NicknameHistorySearchMatch {
     #[serde(deserialize_with = "nullable")]
     pub user_id: i64,
@@ -387,6 +375,7 @@ pub struct NicknameHistorySearchMatch {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
 pub struct NicknameHistoryEntry {
     #[serde(deserialize_with = "nullable")]
     pub previous_display_name: String,
@@ -396,31 +385,4 @@ pub struct NicknameHistoryEntry {
     pub source_log_id: i64,
     #[serde(deserialize_with = "nullable")]
     pub created_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaChunkRequest {
-    pub message_id: String,
-    pub source_generation_id: i64,
-    pub raw_source_log_id: i64,
-    pub source_log_id: i64,
-    pub chat_id: String,
-    pub chat_log_id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub media_index: i64,
-    pub offset: i64,
-    pub length: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MediaChunkResponse {
-    pub chunk_base64: String,
-    pub total_length: i64,
-    pub mime_type: String,
-    pub sha256: String,
-    pub eof: bool,
-    pub media_count: i64,
 }

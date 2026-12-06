@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use self::epoch::Epoch;
 use self::exchange::Prepared;
 use crate::endpoint::{self, BaseEndpoint};
-use crate::error::{Error, Sentinel, TransportError};
+use crate::error::{Error, ErrorKind, TransportError, redacted_url};
 use crate::hmac::{Signer, encode_query_component, sha256_hex};
 use crate::media;
 use crate::transport::{
@@ -27,7 +27,7 @@ use crate::transport::{
 };
 use crate::types::{
     MediaChunkRequest, MediaChunkResponse, MemberListResponse, NicknameHistorySearchResponse,
-    QueryMemberStatsRequest, QueryRecentMessagesRequest, RecentMessagesResponse, ReplyMention,
+    QueryMemberStatsRequest, QueryRecentMessagesRequest, RecentMessagesResponse,
     ReplyStatusSnapshot, RoomEventRecord, RoomListResponse, StatsResponse,
 };
 
@@ -58,10 +58,10 @@ pub enum TransportKind {
 
 impl TransportKind {
     pub fn parse(value: &str) -> Result<Self, Error> {
-        match value.trim().to_lowercase().as_str() {
+        match value.trim().to_ascii_lowercase().as_str() {
             "h3" => Ok(Self::H3),
             "http1" => Ok(Self::Http1),
-            _ => Err(Error::message(format!(
+            _ => Err(Error::invalid_input(format!(
                 "iris: unsupported transport {value:?} (want h3 or http1)"
             ))),
         }
@@ -76,57 +76,6 @@ impl TransportKind {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SendOptions {
-    pub client_request_id: Option<String>,
-    pub thread_id: Option<String>,
-    pub image_content_type: Option<String>,
-    pub mentions: Vec<ReplyMention>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct ReplyFile {
-    file_name: String,
-    content_type: String,
-    data: Bytes,
-}
-
-impl ReplyFile {
-    pub fn new(
-        file_name: impl Into<String>,
-        content_type: impl Into<String>,
-        data: impl Into<Bytes>,
-    ) -> Self {
-        Self {
-            file_name: file_name.into(),
-            content_type: content_type.into(),
-            data: data.into(),
-        }
-    }
-
-    pub fn file_name(&self) -> &str {
-        &self.file_name
-    }
-
-    pub fn content_type(&self) -> &str {
-        &self.content_type
-    }
-
-    pub const fn data(&self) -> &Bytes {
-        &self.data
-    }
-}
-
-impl fmt::Debug for ReplyFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReplyFile")
-            .field("file_name", &self.file_name)
-            .field("content_type", &self.content_type)
-            .field("byte_length", &self.data.len())
-            .finish()
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomEventsQuery {
     pub chat_id: i64,
     pub user_id: Option<i64>,
@@ -137,6 +86,7 @@ pub struct RoomEventsQuery {
     pub descending: bool,
 }
 
+#[non_exhaustive]
 pub struct ClientBuilder {
     base_url: String,
     bot_token: String,
@@ -151,7 +101,7 @@ pub struct ClientBuilder {
 impl fmt::Debug for ClientBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientBuilder")
-            .field("base_url", &crate::error::redacted_url(&self.base_url))
+            .field("base_url", &redacted_url(&self.base_url))
             .field("transport", &self.transport)
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
@@ -194,13 +144,7 @@ impl ClientBuilder {
 
     #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = if timeout.is_zero() {
-            DEFAULT_TIMEOUT
-        } else if timeout.as_secs() >= LONGEST_WAIT.as_secs() {
-            LONGEST_WAIT
-        } else {
-            timeout
-        };
+        self.timeout = timeout;
         self
     }
 
@@ -234,14 +178,21 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client, Error> {
         let base_url = self.base_url.trim();
         if base_url.is_empty() {
-            return Err(Error::message("iris: base URL is required"));
+            return Err(Error::invalid_input("iris: base URL is required"));
         }
         let bot_token = self.bot_token.trim();
         if bot_token.is_empty() {
-            return Err(Error::message("iris: bot token is required"));
+            return Err(Error::invalid_input("iris: bot token is required"));
         }
-        let base = endpoint::parse(base_url)
-            .map_err(|message| Error::message(format!("iris: invalid base endpoint: {message}")))?;
+        if self.timeout.is_zero() {
+            return Err(Error::invalid_input(
+                "iris: client timeout must be positive",
+            ));
+        }
+        let timeout = self.timeout.min(LONGEST_WAIT);
+        let base = endpoint::parse(base_url).map_err(|message| {
+            Error::invalid_input(format!("iris: invalid base endpoint: {message}"))
+        })?;
         let transport = self
             .select_transport(&base)
             .map_err(|error| error.context("select transport"))?;
@@ -252,7 +203,7 @@ impl ClientBuilder {
                     && !self.unrestricted_http1,
                 base,
                 transport,
-                timeout: self.timeout,
+                timeout,
                 epoch: Epoch::default(),
             }),
         })
@@ -262,10 +213,10 @@ impl ClientBuilder {
         match self.transport {
             TransportKind::Http1 => {
                 if !crate::transport::is_loopback_host(base.hostname()) {
-                    return Err(Error::sentinel(Sentinel::Http1ProbeOnly));
+                    return Err(Error::from_kind(ErrorKind::Http1ProbeOnly));
                 }
                 if base.scheme() != "http" {
-                    return Err(Error::message(
+                    return Err(Error::invalid_input(
                         "iris: http1 transport requires an http base URL",
                     ));
                 }
@@ -273,7 +224,7 @@ impl ClientBuilder {
             }
             TransportKind::H3 => {
                 if base.scheme() != "https" {
-                    return Err(Error::message(format!(
+                    return Err(Error::invalid_input(format!(
                         "iris: h3 transport requires https base URL, got {}",
                         base.scheme()
                     )));
@@ -324,7 +275,7 @@ pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
     if valid {
         return Ok(());
     }
-    Err(Error::message(
+    Err(Error::invalid_input(
         "iris: clientRequestId must be 8..160 ASCII bytes using [A-Za-z0-9._:-]",
     ))
 }
@@ -332,15 +283,17 @@ pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
 fn safe_path_segment(label: &str, value: &str) -> Result<String, Error> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(Error::message(format!("iris: {label} must not be blank")));
+        return Err(Error::invalid_input(format!(
+            "iris: {label} must not be blank"
+        )));
     }
     if trimmed.len() > PATH_SEGMENT_MAX {
-        return Err(Error::message(format!(
+        return Err(Error::invalid_input(format!(
             "iris: {label} must be <= {PATH_SEGMENT_MAX} ASCII bytes"
         )));
     }
     if trimmed == "." || trimmed == ".." {
-        return Err(Error::message(format!(
+        return Err(Error::invalid_input(format!(
             "iris: {label} must not be a dot segment"
         )));
     }
@@ -348,7 +301,7 @@ fn safe_path_segment(label: &str, value: &str) -> Result<String, Error> {
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
     {
-        return Err(Error::message(format!(
+        return Err(Error::invalid_input(format!(
             "iris: {label} must use only [A-Za-z0-9._:-]"
         )));
     }
@@ -406,12 +359,12 @@ impl Client {
         let path = format!("{PATH_REPLY_STATUS}/{segment}");
         let snapshot: ReplyStatusSnapshot = self.inner.get(&path).await?;
         if snapshot.request_id != request_id.trim() {
-            return Err(Error::transport(TransportError {
-                op: "get reply status".to_owned(),
-                url: path,
-                idempotent: true,
-                cause: Some(Error::sentinel(Sentinel::ReplyStatusIdentityMismatch)),
-            }));
+            return Err(Error::transport(TransportError::new(
+                "get reply status",
+                &path,
+                true,
+                Some(Error::from_kind(ErrorKind::ReplyStatusIdentityMismatch)),
+            )));
         }
         Ok(snapshot)
     }
@@ -534,19 +487,19 @@ impl Client {
             headers: http::HeaderMap::new(),
             body: Vec::new(),
         };
-        let incoming = exchange::bounded(deadline, inner.transport.send(&inner.base, &request))
-            .await
-            .map_err(|cause| {
-                Error::transport(TransportError {
-                    op: "ping".to_owned(),
-                    url: crate::error::redacted_url(&format!(
-                        "{}{PATH_READY}",
-                        inner.base.as_str()
-                    )),
-                    idempotent: true,
-                    cause: Some(cause),
-                })
-            })?;
+        let incoming = exchange::bounded(
+            deadline,
+            inner.transport.send(&inner.base, &request, deadline),
+        )
+        .await
+        .map_err(|cause| {
+            Error::transport(TransportError::new(
+                "ping",
+                &format!("{}{PATH_READY}", inner.base.as_str()),
+                true,
+                Some(cause),
+            ))
+        })?;
         if incoming.status != 200 {
             let failure = exchange::read_error_response(PATH_READY, incoming, deadline).await;
             return Err(Error::http(failure).context("ping"));

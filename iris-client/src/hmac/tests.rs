@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::{
     AuthorityError, EMPTY_BODY_SHA256_HEX, Signer, TargetError, Transcript, WebhookTranscript,
-    canonical_request_target, canonical_target, normalize_message_id, sha256_hex,
+    canonical_request_target, canonical_target, normalize_message_id, same_authority, sha256_hex,
 };
 
 #[derive(Deserialize)]
@@ -116,38 +116,51 @@ fn check_auth_vector(vector: &AuthVector) {
     );
 }
 
+fn verify_webhook_vector(vector: &WebhookVector) {
+    assert_eq!(vector.signature_version, "v3", "{}", vector.name);
+    assert_eq!(
+        sha256_hex(vector.body.as_bytes()),
+        vector.body_sha256_hex,
+        "{}",
+        vector.name
+    );
+    let transcript = |authority| WebhookTranscript {
+        authority,
+        method: &vector.method,
+        target: &vector.target,
+        timestamp: &vector.timestamp_ms,
+        nonce: &vector.nonce,
+        message_id: &vector.message_id,
+        body_sha256: &vector.body_sha256_hex,
+    };
+    let canonical = transcript(&vector.authority)
+        .canonical()
+        .expect("canonical");
+    assert_eq!(canonical, vector.canonical_request, "{}", vector.name);
+    let signer = Signer::new(&vector.secret);
+    assert_eq!(signer.sign(&canonical), vector.signature, "{}", vector.name);
+    assert_eq!(
+        transcript(&vector.authority).sign(&signer),
+        Ok(vector.signature.clone()),
+        "{}",
+        vector.name
+    );
+    let moved = transcript("other.example:8443");
+    assert_ne!(
+        moved.sign(&signer).expect("moved"),
+        vector.signature,
+        "{}",
+        vector.name
+    );
+}
+
 #[test]
 fn webhook_contract_vectors_match_signer() {
     let vectors: Vec<WebhookVector> =
         serde_json::from_str(WEBHOOK_VECTORS).expect("webhook vectors parse");
     assert!(!vectors.is_empty());
-    for vector in vectors {
-        assert_eq!(vector.signature_version, "v3", "{}", vector.name);
-        assert_eq!(
-            sha256_hex(vector.body.as_bytes()),
-            vector.body_sha256_hex,
-            "{}",
-            vector.name
-        );
-        let transcript = |authority| WebhookTranscript {
-            authority,
-            method: &vector.method,
-            target: &vector.target,
-            timestamp: &vector.timestamp_ms,
-            nonce: &vector.nonce,
-            message_id: &vector.message_id,
-            body_sha256: &vector.body_sha256_hex,
-        };
-        let canonical = transcript(&vector.authority)
-            .canonical()
-            .expect("canonical");
-        assert_eq!(canonical, vector.canonical_request, "{}", vector.name);
-        let signer = Signer::new(&vector.secret);
-        assert_eq!(signer.sign(&canonical), vector.signature, "{}", vector.name);
-        let moved = transcript("other.example:8443")
-            .canonical()
-            .expect("canonical");
-        assert_ne!(signer.sign(&moved), vector.signature, "{}", vector.name);
+    for vector in &vectors {
+        verify_webhook_vector(vector);
     }
 }
 
@@ -159,8 +172,16 @@ fn webhook_canonical_normalizes_authority_method_and_body_hash() {
         ("[2001:0DB8:0:0:0:0:0:1]:443", "[2001:db8::1]:443"),
     ];
     for (authority, normalized) in cases {
-        let canonical = webhook_canonical(authority, "post", &EMPTY_BODY_SHA256_HEX.to_uppercase())
-            .expect("canonical");
+        let transcript = WebhookTranscript {
+            authority,
+            method: "post",
+            target: "/webhook/iris",
+            timestamp: "9003",
+            nonce: "nonce-v3",
+            message_id: "message-v3",
+            body_sha256: &EMPTY_BODY_SHA256_HEX.to_uppercase(),
+        };
+        let canonical = transcript.canonical().expect("canonical");
         let expected = [
             "v3",
             normalized,
@@ -173,6 +194,9 @@ fn webhook_canonical_normalizes_authority_method_and_body_hash() {
         ]
         .join("\n");
         assert_eq!(canonical, expected, "{authority}");
+        let signer = Signer::new("secret");
+        assert_eq!(transcript.sign(&signer), Ok(signer.sign(&expected)));
+        assert!(same_authority(authority, normalized));
     }
 }
 
@@ -184,6 +208,8 @@ fn webhook_canonical_rejects_invalid_authority() {
         ("user@webhook.example", AuthorityError::InvalidHost),
         ("webhook.example/path", AuthorityError::InvalidHost),
         ("webhook.example:", AuthorityError::EmptyHostOrPort),
+        ("webhook.example:0", AuthorityError::InvalidPort),
+        ("[::1]:0", AuthorityError::InvalidPort),
         ("webhook.example:65536", AuthorityError::InvalidPort),
         ("2001:db8::1", AuthorityError::UnbracketedIpv6),
         ("[192.0.2.10]", AuthorityError::InvalidIpv6Host),
@@ -201,6 +227,7 @@ fn webhook_canonical_rejects_invalid_authority() {
             "{authority:?}"
         );
     }
+    assert!(!same_authority("webhook.example:0", "webhook.example:0"));
 }
 
 #[test]

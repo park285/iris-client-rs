@@ -1,16 +1,29 @@
-mod objects;
 #[cfg(test)]
 mod tests;
 
-use serde::de::{DeserializeOwned, Error as _};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    jsonv::validate_bytes(bytes).map_err(serde_json::Error::custom)?;
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value = T::deserialize(objects::Objects(&mut deserializer))?;
-    deserializer.end()?;
-    Ok(value)
+use crate::error::Error;
+
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    jsonv::Syntax::STRICT.from_bytes(bytes).map_err(Error::json)
+}
+
+#[cfg(test)]
+pub fn decode_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
+    jsonv::Syntax::STRICT.from_str(text).map_err(Error::json)
+}
+
+pub fn decode_validated<T: DeserializeOwned>(raw: &jsonv::RawJson) -> Result<T, Error> {
+    raw.decode(jsonv::Syntax::STRICT).map_err(Error::json)
+}
+
+#[cfg(test)]
+pub fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
+    jsonv::Syntax::STRICT
+        .validate_bytes(bytes)
+        .map_err(Error::json)
 }
 
 #[expect(
@@ -46,7 +59,7 @@ pub const fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Leading,
@@ -56,7 +69,7 @@ enum Mode {
     Escape,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ValueScanner {
     position: usize,
     depth: usize,

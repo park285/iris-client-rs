@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use super::is_json;
 
 #[test]
-fn json_media_type_follows_go_mime_parsing() {
+fn json_media_type_follows_rfc_9110_parameter_parsing() {
     let accepted = [
         "application/json",
         "Application/JSON",
@@ -15,6 +15,7 @@ fn json_media_type_follows_go_mime_parsing() {
         "application/json; name=\"\"",
         "application/json; Charset=utf-8; charset=\"utf-8\"",
         "application/json; a=\"x\\y\"; A=\"x\\y\"",
+        "application/json; a=\"x\\y\"; a=\"xy\"",
         "  APPLICATION/Json  ",
     ];
     for value in accepted {
@@ -34,7 +35,7 @@ fn json_media_type_follows_go_mime_parsing() {
         "application/json-patch+json",
         "application/json; Charset=utf-8; charset=UTF-8",
         "application/json; a=1; b=2; A=3",
-        "application/json; a=\"x\\y\"; a=\"xy\"",
+        "application/json; a=\"x\\y\"; a=\"xz\"",
         "application/json;;",
         "application/\u{212a}son",
     ];

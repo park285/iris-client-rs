@@ -2,7 +2,7 @@ use super::MessageContext;
 use crate::webhook::{EventPayload, Message, MessageJson};
 
 fn payload(json: &str) -> EventPayload {
-    EventPayload::from_json(json.to_owned()).expect("payload")
+    EventPayload::from_json(json).expect("payload")
 }
 
 #[test]
@@ -55,19 +55,6 @@ fn context_falls_back_to_message_type_and_snapshots_values() {
 }
 
 #[test]
-fn duplicate_header_names_disable_the_semantic_header() {
-    let message = Message {
-        json: MessageJson {
-            message_type: "1".to_owned(),
-            event_payload: Some(
-                serde_json::from_str(r#"{"type":"a","type":"b","schemaVersion":1}"#)
-                    .expect("payload"),
-            ),
-            ..MessageJson::default()
-        },
-        ..Message::default()
-    };
-    let context = MessageContext::new(&message);
-    assert_eq!(context.event_type(), "1");
-    assert_eq!(context.event_schema_version(), None);
+fn duplicate_header_names_are_rejected_at_event_payload_construction() {
+    assert!(EventPayload::from_json(r#"{"type":"a","type":"b","schemaVersion":1}"#).is_err());
 }

@@ -221,6 +221,7 @@ async fn unsupported_media_and_malformed_body_skip_admission() {
         fixture.status(request).await,
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
+    assert_eq!(fixture.nonce_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         fixture
             .status(signed("{invalid-json", "mid-early", "n2"))

@@ -1,4 +1,8 @@
-use super::{append_capped, parse_http_error_code, truncate_error_body};
+use super::{
+    TRAILER_MAX_BYTES, TYPED_RESPONSE_MAX_BYTES, Trailer, append_capped, parse_http_error_code,
+    truncate_error_body,
+};
+use crate::error::ErrorKind;
 
 #[test]
 fn appended_chunks_keep_one_byte_past_the_limit() {
@@ -10,6 +14,27 @@ fn appended_chunks_keep_one_byte_past_the_limit() {
     let mut small = Vec::new();
     append_capped(&mut small, b"ok", 4);
     assert_eq!(small, b"ok");
+}
+
+#[test]
+fn trailer_check_rejects_non_whitespace_before_size_limits() {
+    let oversized_garbage = vec![b'x'; TRAILER_MAX_BYTES + 1];
+    let error = Trailer {
+        seen: oversized_garbage.len(),
+        total: TYPED_RESPONSE_MAX_BYTES + 1,
+    }
+    .check(&oversized_garbage)
+    .expect_err("non-whitespace garbage");
+    assert!(matches!(error.kind(), ErrorKind::UnexpectedResponseBytes));
+
+    let oversized_spaces = vec![b' '; TRAILER_MAX_BYTES + 1];
+    let error = Trailer {
+        seen: oversized_spaces.len(),
+        total: oversized_spaces.len(),
+    }
+    .check(&oversized_spaces)
+    .expect_err("too large spaces");
+    assert!(error.is_response_too_large(), "{error}");
 }
 
 #[test]

@@ -14,7 +14,7 @@ use httputil::{ReadError, constant_time_eq};
 use serde::Serialize;
 
 use super::content_type;
-use super::lifecycle::Lifecycle;
+use super::lifecycle::{Lifecycle, Slot};
 use super::message::{Message, ParseFailure, WebhookRequest, build_message, parse_request};
 use super::verify::{
     SignatureVersion, has_signature_headers, header_text, message_id_header, request_authority,
@@ -130,21 +130,13 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
 
     #[must_use]
     pub const fn admit_timeout(mut self, timeout: Duration) -> Self {
-        self.admit_timeout = if timeout.is_zero() {
-            DEFAULT_ADMIT_TIMEOUT
-        } else {
-            timeout
-        };
+        self.admit_timeout = timeout;
         self
     }
 
     #[must_use]
     pub const fn nonce_timeout(mut self, timeout: Duration) -> Self {
-        self.nonce_timeout = if timeout.is_zero() {
-            DEFAULT_NONCE_TIMEOUT
-        } else {
-            timeout
-        };
+        self.nonce_timeout = timeout;
         self
     }
 
@@ -161,7 +153,17 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
     pub fn build(self) -> Result<Handler<A, N>, Error> {
         let token = self.token.trim();
         if token.is_empty() {
-            return Err(Error::message("iris: webhook token is required"));
+            return Err(Error::invalid_input("iris: webhook token is required"));
+        }
+        if self.admit_timeout.is_zero() {
+            return Err(Error::invalid_input(
+                "iris: webhook admit_timeout must be positive",
+            ));
+        }
+        if self.nonce_timeout.is_zero() {
+            return Err(Error::invalid_input(
+                "iris: webhook nonce_timeout must be positive",
+            ));
         }
         Ok(Handler {
             signer: Signer::new(token),
@@ -211,8 +213,14 @@ struct SignedHeaders {
     message_id: String,
 }
 
-enum Outcome {
+enum NonceOutcome {
     Accept,
+    Reject,
+    Unavailable,
+}
+
+enum Outcome<'a> {
+    Accept(Slot<'a>),
     Reject,
     Unavailable,
     Closed,
@@ -293,26 +301,30 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
     {
         self.metrics.observe_request();
         let (parts, body) = request.into_parts();
-        let body = match self.accept_transport(&parts, body).await {
-            Ok(body) => body,
+        let (body, message_id, slot) = match self.accept_transport(&parts, body).await {
+            Ok(accepted) => accepted,
             Err(status) => return status,
         };
         let request = match self.decode(&body) {
             Ok(request) => request,
             Err(status) => return status,
         };
-        if message_id_header(&parts.headers) != Some(request.message_id.as_str()) {
+        if message_id != request.message_id {
             self.metrics.observe_bad_request();
             return StatusCode::BAD_REQUEST;
         }
         let message = build_message(request);
         let started = Instant::now();
-        let admission = self.admit(&message, &body).await;
+        let admission = self.admit(&message, &body, slot).await;
         self.metrics.observe_handler_duration(started.elapsed());
         self.admission_status(admission)
     }
 
-    async fn accept_transport<B>(&self, parts: &Parts, body: B) -> Result<Bytes, StatusCode>
+    async fn accept_transport<B>(
+        &self,
+        parts: &Parts,
+        body: B,
+    ) -> Result<(Bytes, String, Slot<'_>), StatusCode>
     where
         B: Body,
         B::Error: Into<BoxError>,
@@ -320,14 +332,17 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if parts.method != Method::POST {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let body = self.authorize(parts, body).await?;
         if !is_json_request(parts) {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
-        Ok(body)
+        self.authorize(parts, body).await
     }
 
-    async fn authorize<B>(&self, parts: &Parts, body: B) -> Result<Bytes, StatusCode>
+    async fn authorize<B>(
+        &self,
+        parts: &Parts,
+        body: B,
+    ) -> Result<(Bytes, String, Slot<'_>), StatusCode>
     where
         B: Body,
         B::Error: Into<BoxError>,
@@ -335,7 +350,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if let Some(signed) = self.authorize_headers(parts) {
             let body = self.read_body(body).await?;
             match self.authorize_body(parts, &signed, &body).await {
-                Outcome::Accept => return Ok(body),
+                Outcome::Accept(slot) => return Ok((body, signed.message_id, slot)),
                 Outcome::Unavailable => return Err(StatusCode::SERVICE_UNAVAILABLE),
                 Outcome::Closed => {
                     self.metrics.observe_enqueue_failure();
@@ -400,12 +415,17 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             })
     }
 
-    async fn authorize_body(&self, parts: &Parts, signed: &SignedHeaders, body: &[u8]) -> Outcome {
+    async fn authorize_body(
+        &self,
+        parts: &Parts,
+        signed: &SignedHeaders,
+        body: &[u8],
+    ) -> Outcome<'_> {
         let body_sha256 = sha256_hex(body);
         if !constant_time_eq(&signed.body_sha256, &body_sha256) {
             return Outcome::Reject;
         }
-        let Some(authority) = request_authority(&parts.uri, parts.version, &parts.headers) else {
+        let Some(authority) = request_authority(&parts.uri, &parts.headers) else {
             return Outcome::Reject;
         };
         let transcript = WebhookTranscript {
@@ -417,22 +437,26 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             message_id: &signed.message_id,
             body_sha256: &body_sha256,
         };
-        let Ok(canonical) = transcript.canonical() else {
+        let Ok(expected) = transcript.sign(&self.signer) else {
             return Outcome::Reject;
         };
-        if !constant_time_eq(&signed.signature, &self.signer.sign(&canonical)) {
+        if !constant_time_eq(&signed.signature, &expected) {
             return Outcome::Reject;
         }
         self.diagnostics
             .v3_validated
             .fetch_add(1, Ordering::Relaxed);
-        if self.lifecycle.is_closed() {
+        let Some(slot) = self.lifecycle.enter() else {
             return Outcome::Closed;
+        };
+        match self.check_nonce(parts.method.as_str(), signed).await {
+            NonceOutcome::Accept => Outcome::Accept(slot),
+            NonceOutcome::Reject => Outcome::Reject,
+            NonceOutcome::Unavailable => Outcome::Unavailable,
         }
-        self.check_nonce(parts.method.as_str(), signed).await
     }
 
-    async fn check_nonce(&self, method: &str, signed: &SignedHeaders) -> Outcome {
+    async fn check_nonce(&self, method: &str, signed: &SignedHeaders) -> NonceOutcome {
         let key = [
             method.to_ascii_uppercase().as_str(),
             &signed.target,
@@ -442,8 +466,8 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         .join("\n");
         let check = self.nonce_store.is_duplicate(&key, self.replay_window * 2);
         let error = match tokio::time::timeout(self.nonce_timeout, check).await {
-            Ok(Ok(false)) => return Outcome::Accept,
-            Ok(Ok(true)) => return Outcome::Reject,
+            Ok(Ok(false)) => return NonceOutcome::Accept,
+            Ok(Ok(true)) => return NonceOutcome::Reject,
             Ok(Err(error)) => format!("check nonce replay: {}", chain_text(&*error)),
             Err(_) => "check nonce replay: deadline exceeded".to_owned(),
         };
@@ -451,7 +475,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             error,
             "webhook hmac nonce check failed; the request is rejected with 503 so the sender retransmits instead of dropping it"
         );
-        Outcome::Unavailable
+        NonceOutcome::Unavailable
     }
 
     fn decode(&self, body: &[u8]) -> Result<WebhookRequest, StatusCode> {
@@ -467,14 +491,12 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         })
     }
 
-    async fn admit(&self, message: &Message, body: &Bytes) -> Option<Admission> {
-        let _slot = self.lifecycle.enter()?;
+    async fn admit(&self, message: &Message, body: &Bytes, _slot: Slot<'_>) -> Option<Admission> {
         let admission = tokio::time::timeout(
             self.admit_timeout,
             self.admitter.admit_message(message, body),
         );
         tokio::select! {
-            biased;
             () = self.lifecycle.cancelled() => None,
             result = admission => self.admitted(result),
         }

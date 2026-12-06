@@ -1,15 +1,15 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
-use std::fmt::{self, Write};
+use std::fmt::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU16;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hmac;
 use http::HeaderName;
 
-use crate::error::Sentinel;
+use crate::error::{Error, ErrorKind};
 
 pub const EMPTY_BODY_SHA256_HEX: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -32,6 +32,7 @@ pub const IRIS_SIGNATURE_VERSION: HeaderName = HeaderName::from_static("x-iris-s
 pub const MAX_MESSAGE_ID_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TargetError {
     MalformedQuery,
     DuplicateQueryKey,
@@ -43,13 +44,14 @@ impl fmt::Display for TargetError {
             Self::MalformedQuery => {
                 f.write_str("iris: request target has malformed percent-encoding in query")
             }
-            Self::DuplicateQueryKey => f.write_str(Sentinel::DuplicateQueryKey.text()),
+            Self::DuplicateQueryKey => fmt::Display::fmt(&ErrorKind::DuplicateQueryKey, f),
         }
     }
 }
 
 impl std::error::Error for TargetError {}
 
+#[derive(Clone, Copy, Debug)]
 pub struct Transcript<'a> {
     pub method: &'a str,
     pub target: &'a str,
@@ -59,19 +61,22 @@ pub struct Transcript<'a> {
 }
 
 impl Transcript<'_> {
-    pub(crate) fn sign(&self, signer: &Signer) -> String {
-        let method = uppercase(self.method);
-        signer.sign_lines(&[
-            &method,
-            self.target,
-            self.timestamp,
-            self.nonce,
-            self.body_sha256,
-        ])
+    pub fn sign(&self, signer: &Signer) -> String {
+        let mut context = hmac::Context::with_key(&signer.key);
+        write_ascii_upper(&mut context, self.method);
+        context.update(b"\n");
+        context.update(self.target.as_bytes());
+        context.update(b"\n");
+        context.update(self.timestamp.as_bytes());
+        context.update(b"\n");
+        context.update(self.nonce.as_bytes());
+        context.update(b"\n");
+        context.update(self.body_sha256.as_bytes());
+        hex(context.sign().as_ref())
     }
 
     #[cfg(test)]
-    pub(crate) fn canonical(&self) -> String {
+    pub fn canonical(&self) -> String {
         [
             self.method.to_ascii_uppercase().as_str(),
             self.target,
@@ -83,14 +88,7 @@ impl Transcript<'_> {
     }
 }
 
-fn uppercase(method: &str) -> Cow<'_, str> {
-    if method.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        Cow::Owned(method.to_ascii_uppercase())
-    } else {
-        Cow::Borrowed(method)
-    }
-}
-
+#[derive(Clone, Copy, Debug)]
 pub struct WebhookTranscript<'a> {
     pub authority: &'a str,
     pub method: &'a str,
@@ -102,8 +100,32 @@ pub struct WebhookTranscript<'a> {
 }
 
 impl WebhookTranscript<'_> {
-    pub(crate) fn canonical(&self) -> Result<String, AuthorityError> {
-        let authority = canonical_authority(self.authority)?;
+    pub fn sign(&self, signer: &Signer) -> Result<String, AuthorityError> {
+        let parsed = parse_authority(self.authority)?;
+        let mut context = hmac::Context::with_key(&signer.key);
+        context.update(SIGNATURE_VERSION_V3.as_bytes());
+        context.update(b"\n");
+        write_parsed_authority(&mut context, &parsed);
+        context.update(b"\n");
+        write_ascii_upper(&mut context, self.method);
+        context.update(b"\n");
+        context.update(self.target.as_bytes());
+        context.update(b"\n");
+        context.update(self.timestamp.as_bytes());
+        context.update(b"\n");
+        context.update(self.nonce.as_bytes());
+        context.update(b"\n");
+        context.update(self.message_id.as_bytes());
+        context.update(b"\n");
+        write_ascii_lower(&mut context, self.body_sha256);
+        Ok(hex(context.sign().as_ref()))
+    }
+
+    #[cfg(test)]
+    pub fn canonical(&self) -> Result<String, AuthorityError> {
+        let parsed = parse_authority(self.authority)?;
+        let mut authority = String::new();
+        write_parsed_authority(&mut authority, &parsed);
         Ok([
             SIGNATURE_VERSION_V3,
             authority.as_str(),
@@ -119,6 +141,7 @@ impl WebhookTranscript<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AuthorityError {
     SurroundingWhitespace,
     InvalidBracketedHost,
@@ -152,30 +175,28 @@ impl fmt::Display for AuthorityError {
     }
 }
 
+impl std::error::Error for AuthorityError {}
+
 pub struct Signer {
     key: hmac::Key,
 }
 
+impl fmt::Debug for Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signer").finish_non_exhaustive()
+    }
+}
+
 impl Signer {
-    pub(crate) fn new(secret: &str) -> Self {
+    pub fn new(secret: &str) -> Self {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
         }
     }
 
-    pub(crate) fn sign(&self, canonical: &str) -> String {
+    #[cfg(test)]
+    pub fn sign(&self, canonical: &str) -> String {
         hex(hmac::sign(&self.key, canonical.as_bytes()).as_ref())
-    }
-
-    fn sign_lines(&self, lines: &[&str]) -> String {
-        let mut context = hmac::Context::with_key(&self.key);
-        for (index, line) in lines.iter().enumerate() {
-            if index > 0 {
-                context.update(b"\n");
-            }
-            context.update(line.as_bytes());
-        }
-        hex(context.sign().as_ref())
     }
 }
 
@@ -317,27 +338,56 @@ pub fn normalize_message_id(raw: &str) -> Option<&str> {
         .then_some(message_id)
 }
 
-fn canonical_authority(authority: &str) -> Result<String, AuthorityError> {
+pub fn same_authority(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (parse_authority(left), parse_authority(right)) else {
+        return false;
+    };
+    left.port == right.port && hosts_equal(&left.host, &right.host)
+}
+
+pub fn validate_authority(authority: &str) -> Result<(), Error> {
+    parse_authority(authority)
+        .map(|_| ())
+        .map_err(|error| Error::invalid_input(error.to_string()))
+}
+
+enum ParsedHost<'a> {
+    Ipv6(Ipv6Addr),
+    Ipv4(Ipv4Addr),
+    Name(&'a str),
+}
+
+struct ParsedAuthority<'a> {
+    host: ParsedHost<'a>,
+    port: Option<NonZeroU16>,
+}
+
+fn hosts_equal(left: &ParsedHost<'_>, right: &ParsedHost<'_>) -> bool {
+    match (left, right) {
+        (ParsedHost::Ipv6(a), ParsedHost::Ipv6(b)) => a == b,
+        (ParsedHost::Ipv4(a), ParsedHost::Ipv4(b)) => a == b,
+        (ParsedHost::Name(a), ParsedHost::Name(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+fn parse_authority(authority: &str) -> Result<ParsedAuthority<'_>, AuthorityError> {
     if authority.is_empty() || authority.trim() != authority {
         return Err(AuthorityError::SurroundingWhitespace);
     }
     let parts = split_authority(authority)?;
-    let host = canonical_host(parts.host, parts.bracketed)?;
+    let host = parse_host(parts.host, parts.bracketed)?;
     let Some(port) = parts.port else {
-        return Ok(host);
+        return Ok(ParsedAuthority { host, port: None });
     };
     if !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(AuthorityError::InvalidPort);
     }
-    let number: u16 = port.parse().map_err(|_| AuthorityError::InvalidPort)?;
-    Ok(format!("{host}:{number}"))
-}
-
-pub fn same_authority(left: &str, right: &str) -> bool {
-    matches!(
-        (canonical_authority(left), canonical_authority(right)),
-        (Ok(left), Ok(right)) if left == right
-    )
+    let number: NonZeroU16 = port.parse().map_err(|_| AuthorityError::InvalidPort)?;
+    Ok(ParsedAuthority {
+        host,
+        port: Some(number),
+    })
 }
 
 struct AuthorityParts<'a> {
@@ -383,19 +433,110 @@ fn split_authority(authority: &str) -> Result<AuthorityParts<'_>, AuthorityError
     })
 }
 
-fn canonical_host(host: &str, bracketed: bool) -> Result<String, AuthorityError> {
+fn parse_host(host: &str, bracketed: bool) -> Result<ParsedHost<'_>, AuthorityError> {
     if bracketed {
         let address: Ipv6Addr = host.parse().map_err(|_| AuthorityError::InvalidIpv6Host)?;
-        return Ok(format!("[{address}]"));
+        return Ok(ParsedHost::Ipv6(address));
     }
     if let Ok(address) = host.parse::<Ipv4Addr>() {
-        return Ok(address.to_string());
+        return Ok(ParsedHost::Ipv4(address));
     }
     if host
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
     {
-        return Ok(host.to_ascii_lowercase());
+        return Ok(ParsedHost::Name(host));
     }
     Err(AuthorityError::InvalidHost)
+}
+
+trait ByteSink {
+    fn write_bytes(&mut self, bytes: &[u8]);
+}
+
+impl ByteSink for hmac::Context {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+#[cfg(test)]
+impl ByteSink for String {
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            self.push_str(text);
+        }
+    }
+}
+
+struct StackWriter<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackWriter<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> fmt::Write for StackWriter<N> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let bytes = text.as_bytes();
+        let end = self.len + bytes.len();
+        if end > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn write_parsed_authority(sink: &mut impl ByteSink, parsed: &ParsedAuthority<'_>) {
+    match parsed.host {
+        ParsedHost::Ipv6(address) => {
+            let mut writer = StackWriter::<64>::new();
+            let _ = write!(writer, "[{address}]");
+            sink.write_bytes(writer.as_bytes());
+        }
+        ParsedHost::Ipv4(address) => {
+            let mut writer = StackWriter::<32>::new();
+            let _ = write!(writer, "{address}");
+            sink.write_bytes(writer.as_bytes());
+        }
+        ParsedHost::Name(host) => write_ascii_lower(sink, host),
+    }
+    if let Some(port) = parsed.port {
+        let mut writer = StackWriter::<8>::new();
+        let _ = write!(writer, ":{port}");
+        sink.write_bytes(writer.as_bytes());
+    }
+}
+
+fn write_ascii_upper(sink: &mut impl ByteSink, text: &str) {
+    let mut buf = [0_u8; 64];
+    for chunk in text.as_bytes().chunks(64) {
+        for (dst, src) in buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_uppercase();
+        }
+        sink.write_bytes(&buf[..chunk.len()]);
+    }
+}
+
+fn write_ascii_lower(sink: &mut impl ByteSink, text: &str) {
+    let mut buf = [0_u8; 64];
+    for chunk in text.as_bytes().chunks(64) {
+        for (dst, src) in buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_lowercase();
+        }
+        sink.write_bytes(&buf[..chunk.len()]);
+    }
 }

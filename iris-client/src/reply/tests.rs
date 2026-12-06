@@ -8,7 +8,8 @@ use super::{
     classify_reply_status, reissued_client_request_id, reply_status_room_not_joined,
     send_with_reissue,
 };
-use crate::types::ReplyStatusSnapshot;
+use crate::error::{Error, chain_text};
+use crate::types::{ReplyState, ReplyStatusSnapshot};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,18 +95,34 @@ fn reissued_ids_reject_invalid_bases() {
 
 #[test]
 fn reply_status_classification_is_exact() {
+    assert_eq!(
+        classify_reply_status(&ReplyState::Queued),
+        ReplyStatusClass::Pending
+    );
+    assert_eq!(
+        classify_reply_status(&ReplyState::InFlight),
+        ReplyStatusClass::Pending
+    );
     for state in ["queued", "preparing", "prepared", "sending"] {
         assert_eq!(
-            classify_reply_status(state),
+            classify_reply_status(&ReplyState::from(state)),
             ReplyStatusClass::Pending,
             "{state}"
         );
     }
     assert_eq!(
-        classify_reply_status("handoff_completed"),
+        classify_reply_status(&ReplyState::from("handoff_completed")),
         ReplyStatusClass::HandoffCompleted
     );
-    assert_eq!(classify_reply_status("failed"), ReplyStatusClass::Failed);
+    assert_eq!(
+        classify_reply_status(&ReplyState::from("failed")),
+        ReplyStatusClass::Failed
+    );
+    assert_unknown_reply_states();
+    assert_eq!(ReplyStatusClass::Unknown.as_str(), "outcome_unknown");
+}
+
+fn assert_unknown_reply_states() {
     for state in [
         "outcome_unknown",
         "",
@@ -120,18 +137,17 @@ fn reply_status_classification_is_exact() {
         "canceled",
     ] {
         assert_eq!(
-            classify_reply_status(state),
+            classify_reply_status(&ReplyState::from(state)),
             ReplyStatusClass::Unknown,
             "{state:?}"
         );
     }
-    assert_eq!(ReplyStatusClass::Unknown.as_str(), "outcome_unknown");
 }
 
 #[test]
 fn room_not_joined_requires_failed_state_and_exact_reason() {
     let snapshot = |state: &str, reason: Option<&str>| ReplyStatusSnapshot {
-        state: state.to_owned(),
+        state: ReplyState::from(state),
         reason: reason.map(str::to_owned),
         ..ReplyStatusSnapshot::default()
     };
@@ -229,6 +245,20 @@ async fn conflicts_reissue_until_accepted() {
 }
 
 #[tokio::test]
+async fn generation_zero_trims_base_like_reissued_generations() {
+    let sends = Sends::new(vec![Err(CONFLICT), Ok(1)]);
+    let outcome = send_with_reissue(
+        "  chatbotrs:abc123\t",
+        reissued_client_request_id,
+        is_conflict,
+        |id, generation| sends.send(id, generation),
+    )
+    .await;
+    assert!(matches!(outcome, Ok(1)));
+    assert_eq!(sends.seen(), ladder(2));
+}
+
+#[tokio::test]
 async fn the_last_conflict_exhausts_the_ladder() {
     let sends = Sends::new(vec![Err(CONFLICT); 3]);
     let outcome = run(&sends).await;
@@ -277,4 +307,18 @@ async fn a_base_that_cannot_be_reissued_keeps_the_conflict() {
             error: ReissueError::BaseAlreadyReissued { .. }
         }
     ));
+}
+
+#[test]
+fn reissue_errors_do_not_duplicate_display_and_source() {
+    let candidate = ReissueError::InvalidCandidate(Error::message("bad id"));
+    assert_eq!(chain_text(&candidate), candidate.to_string());
+    assert!(std::error::Error::source(&candidate).is_none());
+
+    let failure: ReissueFailure<Error, ReissueError> = ReissueFailure::Rejected {
+        generation: 1,
+        error: Error::message("boom"),
+    };
+    assert_eq!(chain_text(&failure), failure.to_string());
+    assert!(std::error::Error::source(&failure).is_none());
 }

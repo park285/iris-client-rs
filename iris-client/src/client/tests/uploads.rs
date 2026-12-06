@@ -5,10 +5,13 @@ use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use serde_json::json;
 
 use super::support::{ACCEPTED, Recorded, Reply, Server, constant, multipart, serve_protected};
-use crate::client::{ReplyFile, SendOptions};
 use crate::error::chain_text;
 use crate::hmac::sha256_hex;
-use crate::types::{MentionUserId, ReplyMention};
+use crate::mime::MediaContentType;
+use crate::types::{
+    FileOptions, ImageOptions, MentionUserId, ReplyFile, ReplyMention, ReplyMeta, ReplyPayload,
+    TextOptions,
+};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -16,12 +19,15 @@ async fn accepting() -> Server {
     constant(|| Reply::json(200, ACCEPTED)).await
 }
 
-fn options(id: Option<&str>, thread: Option<&str>) -> SendOptions {
-    SendOptions {
-        client_request_id: id.map(str::to_owned),
-        thread_id: thread.map(str::to_owned),
-        ..SendOptions::default()
+fn meta(id: Option<&str>, thread: Option<&str>) -> ReplyMeta {
+    let mut meta = ReplyMeta::new();
+    if let Some(id) = id {
+        meta = meta.with_client_request_id(id);
     }
+    if let Some(thread) = thread {
+        meta = meta.with_thread_id(thread);
+    }
+    meta
 }
 
 fn last(server: &Server) -> Recorded {
@@ -32,14 +38,13 @@ fn last(server: &Server) -> Recorded {
 async fn text_reply_carries_thread_id_and_mentions() {
     let server = accepting().await;
     let client = server.client();
-    let mut with_mentions = options(Some("chatbotrs:log-42:reply-v1"), Some("12345"));
-    with_mentions.mentions = vec![ReplyMention {
-        user_id: MentionUserId::Number(123_456_789),
-        nickname: "홍길동".to_owned(),
-        ..ReplyMention::default()
-    }];
+    let mention =
+        ReplyMention::by_nickname(MentionUserId::Number(123_456_789), "홍길동").expect("mention");
+    let options = TextOptions::new()
+        .with_meta(meta(Some("chatbotrs:log-42:reply-v1"), Some("12345")))
+        .with_mentions(vec![mention]);
     client
-        .send_message("room-a", "@홍길동 hello", &with_mentions)
+        .send_message("room-a", "@홍길동 hello", &options)
         .await
         .expect("accepted");
     assert_eq!(
@@ -56,14 +61,40 @@ async fn text_reply_carries_thread_id_and_mentions() {
 }
 
 #[tokio::test]
+async fn send_reply_dispatches_all_payload_variants() {
+    let server = accepting().await;
+    let client = server.client();
+    let file =
+        ReplyFile::new("note.txt", "text/plain", Bytes::from_static(b"hi")).expect("valid file");
+    let images = [Bytes::from_static(PNG), Bytes::from_static(b"GIF89a")];
+    let payloads = [
+        ReplyPayload::text("hello", &[]),
+        ReplyPayload::rich_text("**hi**", &[]),
+        ReplyPayload::image(Bytes::from_static(PNG), None),
+        ReplyPayload::multiple_images(&images),
+        ReplyPayload::file(&file),
+    ];
+    for payload in payloads {
+        client
+            .send_reply(
+                "room-a",
+                payload,
+                &meta(Some("chatbotrs:log-42:send"), None),
+            )
+            .await
+            .expect("accepted");
+    }
+    assert_eq!(server.protected().len(), 5);
+}
+
+#[tokio::test]
 async fn rich_text_keeps_exact_64_bit_mention_ids() {
     let server = accepting().await;
-    let mut rich = options(Some("chatbotrs:log-42:richtext-v1"), Some("12345"));
-    rich.mentions = vec![ReplyMention {
-        user_id: MentionUserId::Number(9_007_199_254_740_993),
-        nickname: "홍길동".to_owned(),
-        ..ReplyMention::default()
-    }];
+    let mention = ReplyMention::by_nickname(MentionUserId::Number(9_007_199_254_740_993), "홍길동")
+        .expect("mention");
+    let rich = TextOptions::new()
+        .with_meta(meta(Some("chatbotrs:log-42:richtext-v1"), Some("12345")))
+        .with_mentions(vec![mention]);
     server
         .client()
         .send_rich_text("room-a", "**굵게** ||스포일러||", &rich)
@@ -84,44 +115,17 @@ async fn invalid_options_are_rejected_before_transport() {
     let server = accepting().await;
     let client = server.client();
     let error = client
-        .send_message("room-a", "hello", &options(None, Some("abc")))
+        .send_message(
+            "room-a",
+            "hello",
+            &TextOptions::new().with_meta(meta(None, Some("abc"))),
+        )
         .await
         .expect_err("thread id");
     assert!(
         chain_text(&error).contains("threadId must be numeric"),
         "{error}"
     );
-    let mentioned = SendOptions {
-        mentions: vec![ReplyMention {
-            user_id: MentionUserId::Number(1),
-            nickname: "a".to_owned(),
-            ..ReplyMention::default()
-        }],
-        ..SendOptions::default()
-    };
-    assert!(
-        client
-            .send_image("room-a", Bytes::from_static(PNG), &mentioned)
-            .await
-            .is_err()
-    );
-    let typed = SendOptions {
-        image_content_type: Some("image/png".to_owned()),
-        ..SendOptions::default()
-    };
-    for error in [
-        client.send_message("room-a", "hello", &typed).await.err(),
-        client
-            .send_rich_text("room-a", "**hi**", &typed)
-            .await
-            .err(),
-    ] {
-        let error = error.expect("text replies reject image_content_type");
-        assert!(
-            chain_text(&error).contains("image_content_type is supported only for send_image"),
-            "{error}"
-        );
-    }
     assert_eq!(server.requests().len(), 0);
 }
 
@@ -130,15 +134,11 @@ async fn image_format_errors_precede_transport() {
     let server = accepting().await;
     let client = server.client();
     let mp4 = Bytes::from_static(b"\x00\x00\x00\x18ftypmp42");
-    let jpeg = SendOptions {
-        image_content_type: Some("image/jpeg".to_owned()),
-        ..SendOptions::default()
-    };
-    let octet = SendOptions {
-        image_content_type: Some("application/octet-stream".to_owned()),
-        ..SendOptions::default()
-    };
-    let plain = SendOptions::default();
+    let jpeg =
+        ImageOptions::new().with_content_type(MediaContentType::parse("image/jpeg").expect("mime"));
+    let octet = ImageOptions::new()
+        .with_content_type(MediaContentType::parse("application/octet-stream").expect("mime"));
+    let plain = ImageOptions::default();
     let garbage = Bytes::from_static(b"not an image");
     let cases = [
         (
@@ -150,7 +150,11 @@ async fn image_format_errors_precede_transport() {
         ),
         (
             client
-                .send_multiple_images("room-a", &[Bytes::from_static(PNG), garbage], &plain)
+                .send_multiple_images(
+                    "room-a",
+                    &[Bytes::from_static(PNG), garbage],
+                    &ReplyMeta::default(),
+                )
                 .await
                 .err(),
             "image 1: iris: unrecognized image format",
@@ -174,6 +178,59 @@ async fn image_format_errors_precede_transport() {
     assert_eq!(server.requests().len(), 0);
 }
 
+#[tokio::test]
+async fn image_magic_bytes_distinguish_mp4_from_other_isobmff_and_truncated_headers() {
+    let server = accepting().await;
+    let client = server.client();
+    for rejected in [
+        b"\x89PNG".as_slice(),
+        b"GIF8",
+        b"\x00\x00\x00\x18ftypheic",
+        b"\x00\x00\x00\x18ftypavif",
+        b"\x00\x00\x00\x18ftypqt  ",
+        b"\x00\x00\x00\x18ftypM4A ",
+    ] {
+        let error = client
+            .send_image(
+                "room-a",
+                Bytes::copy_from_slice(rejected),
+                &ImageOptions::default(),
+            )
+            .await
+            .expect_err("rejected signature");
+        assert!(
+            chain_text(&error).contains("iris: unrecognized image format"),
+            "{error}"
+        );
+    }
+    assert_eq!(server.requests().len(), 0);
+
+    for (accepted, expected_mime) in [
+        (b"\x89PNG\r\n\x1a\n".as_slice(), "image/png"),
+        (b"\xFF\xD8\xFF\xE0", "image/jpeg"),
+        (b"RIFF\x00\x00\x00\x00WEBP", "image/webp"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"\x00\x00\x00\x18ftypmp41", "video/mp4"),
+        (b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+        (b"\x00\x00\x00\x18ftypisom", "video/mp4"),
+        (b"\x00\x00\x00\x18ftypiso2", "video/mp4"),
+        (b"\x00\x00\x00\x18ftypM4V ", "video/mp4"),
+        (b"\x00\x00\x00\x18ftypavc1", "video/mp4"),
+    ] {
+        client
+            .send_image(
+                "room-a",
+                Bytes::copy_from_slice(accepted),
+                &ImageOptions::default(),
+            )
+            .await
+            .expect("accepted signature");
+        let parts = multipart(&last(&server));
+        assert_eq!(parts[1].header("Content-Type"), Some(expected_mime));
+    }
+}
+
 fn assert_known_length(request: &Recorded) {
     let length: usize = request
         .header(&CONTENT_LENGTH)
@@ -195,7 +252,7 @@ async fn single_image_is_sent_as_known_length_multipart() {
         .send_image(
             "room-b",
             payload.clone(),
-            &options(Some("chatbotrs:log-42:image-v1"), None),
+            &ImageOptions::new().with_meta(meta(Some("chatbotrs:log-42:image-v1"), None)),
         )
         .await
         .expect("accepted");
@@ -233,10 +290,8 @@ async fn single_image_is_sent_as_known_length_multipart() {
 #[tokio::test]
 async fn explicit_mp4_content_type_is_preserved() {
     let server = accepting().await;
-    let video = SendOptions {
-        image_content_type: Some("video/mp4".to_owned()),
-        ..SendOptions::default()
-    };
+    let video =
+        ImageOptions::new().with_content_type(MediaContentType::parse("video/mp4").expect("mime"));
     server
         .client()
         .send_image(
@@ -264,7 +319,7 @@ async fn multiple_images_keep_order_and_thread() {
         .send_multiple_images(
             "room-c",
             &[first.clone(), second.clone()],
-            &options(None, Some("999")),
+            &meta(None, Some("999")),
         )
         .await
         .expect("accepted");
@@ -296,13 +351,14 @@ async fn file_reply_follows_the_iris_multipart_contract() {
         "분기 보고서 final.PDF",
         "Application/PDF",
         Bytes::from_static(b"quarterly-report"),
-    );
+    )
+    .expect("file");
     let accepted = server
         .client()
         .send_file(
             "room-a",
             &file,
-            &options(Some("client:file:0001"), Some("456")),
+            &FileOptions::new().with_meta(meta(Some("client:file:0001"), Some("456"))),
         )
         .await
         .expect("accepted");
@@ -333,17 +389,4 @@ async fn file_reply_follows_the_iris_multipart_contract() {
     );
     assert_eq!(parts[1].header("Content-Type"), Some("application/pdf"));
     assert_eq!(parts[1].body, b"quarterly-report");
-}
-
-#[tokio::test]
-async fn unsafe_file_name_is_rejected_before_transport() {
-    let server = accepting().await;
-    let file = ReplyFile::new("../secret.txt", "text/plain", Bytes::from_static(b"x"));
-    let error = server
-        .client()
-        .send_file("room-a", &file, &SendOptions::default())
-        .await
-        .expect_err("unsafe name");
-    assert!(chain_text(&error).contains("invalid file name"), "{error}");
-    assert_eq!(server.requests().len(), 0);
 }

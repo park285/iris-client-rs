@@ -1,6 +1,6 @@
 [package]
 name = "iris-client-rs"
-version = "0.1.3"
+version = "0.2.0"
 description = "HTTP/3 API client and webhook SDK for Iris"
 edition.workspace = true
 rust-version.workspace = true
@@ -33,6 +33,7 @@ jsonv = { workspace = true }
 aws-lc-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
 tracing = { workspace = true }
 

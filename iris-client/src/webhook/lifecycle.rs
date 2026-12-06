@@ -50,10 +50,6 @@ impl Lifecycle {
         }
     }
 
-    pub(super) fn is_closed(&self) -> bool {
-        self.state().closed
-    }
-
     fn active(&self) -> usize {
         self.state().active
     }

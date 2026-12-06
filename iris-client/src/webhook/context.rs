@@ -32,11 +32,7 @@ struct SemanticHeader {
 }
 
 fn semantic_header(payload: &EventPayload) -> SemanticHeader {
-    let raw = payload.get().trim();
-    if raw.is_empty() {
-        return SemanticHeader::default();
-    }
-    json::decode(raw.as_bytes()).unwrap_or_default()
+    json::decode_validated(payload.raw()).unwrap_or_default()
 }
 
 impl MessageContext {

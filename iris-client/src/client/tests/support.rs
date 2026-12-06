@@ -195,7 +195,10 @@ impl Reply {
 
     pub fn header(mut self, name: HeaderName, value: &str) -> Self {
         if let Self::Respond { headers, .. } = &mut self {
-            headers.push((name, HeaderValue::from_str(value).expect("header value")));
+            headers.push((
+                name,
+                HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
+            ));
         }
         self
     }

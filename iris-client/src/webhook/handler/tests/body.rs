@@ -160,7 +160,7 @@ async fn h3_handshake_timeout() -> iris_h3::Error {
         .expect("certificate")
         .cert
         .pem();
-    let roots = iris_h3::parse_roots(certificate.as_bytes()).expect("roots");
+    let roots = iris_h3::parse_trust_anchors(certificate.as_bytes()).expect("trust anchors");
     let config = iris_h3::client_config(&roots, iris_h3::QuicSettings::STACK).expect("config");
     let silent = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("peer");
     let address = silent.local_addr().expect("address");
@@ -340,33 +340,57 @@ async fn iris_payload_vectors_round_trip_through_admission() {
     }
 }
 
+fn test_builder() -> super::TestBuilder {
+    Handler::builder(
+        Recorder {
+            admitted: Admitted::default(),
+            behavior: Behavior::Accept,
+        },
+        NonceStore {
+            seen: Nonces::default(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            behavior: NonceBehavior::Memory,
+        },
+    )
+}
+
 #[test]
-fn builder_requires_token_and_normalizes_zero_options() {
-    let builder = || {
-        Handler::builder(
-            Recorder {
-                admitted: Admitted::default(),
-                behavior: Behavior::Accept,
-            },
-            NonceStore {
-                seen: Nonces::default(),
-                calls: Arc::new(AtomicUsize::new(0)),
-                behavior: NonceBehavior::Memory,
-            },
-        )
-    };
+fn builder_requires_token() {
     for token in ["", "   "] {
-        let error = builder().token(token).build().expect_err("token required");
+        let error = test_builder()
+            .token(token)
+            .build()
+            .expect_err("token required");
         assert!(
             error
                 .to_string()
                 .starts_with("iris: webhook token is required")
         );
     }
-    let handler = builder()
+}
+
+#[test]
+fn builder_rejects_zero_timeouts_and_normalizes_zero_body_limit() {
+    assert!(
+        test_builder()
+            .token("t")
+            .admit_timeout(Duration::ZERO)
+            .build()
+            .expect_err("zero admit_timeout")
+            .to_string()
+            .contains("admit_timeout must be positive")
+    );
+    assert!(
+        test_builder()
+            .token("t")
+            .nonce_timeout(Duration::ZERO)
+            .build()
+            .expect_err("zero nonce_timeout")
+            .to_string()
+            .contains("nonce_timeout must be positive")
+    );
+    let handler = test_builder()
         .token(" final-token ")
-        .admit_timeout(Duration::ZERO)
-        .nonce_timeout(Duration::ZERO)
         .max_body_bytes(0)
         .build()
         .expect("handler");

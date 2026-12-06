@@ -2,12 +2,11 @@ use bytes::Bytes;
 
 use super::{
     MAX_METADATA_BYTES, MAX_MULTIPART_BODY_BYTES, MAX_SINGLE_FILE_BYTES, MAX_SINGLE_IMAGE_BYTES,
-    MAX_TOTAL_IMAGE_BYTES, file_envelope, image_envelope, normalize_reply_file, validate_envelope,
-    validate_images,
+    MAX_TOTAL_IMAGE_BYTES, file_envelope, image_envelope, validate_envelope, validate_images,
 };
-use crate::client::ReplyFile;
 use crate::error::chain_text;
 use crate::hmac::sha256_hex;
+use crate::types::ReplyFile;
 
 fn joined(chunks: &[Bytes]) -> Vec<u8> {
     chunks
@@ -83,7 +82,11 @@ fn image_envelope_is_deterministic_and_hashes_the_whole_body() {
         "multipart/form-data; boundary=boundary-1"
     );
     let text = String::from_utf8_lossy(&body);
-    assert!(text.starts_with("--boundary-1\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"type\":\"image\""));
+    assert!(
+        text.starts_with(
+            "--boundary-1\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"type\":\"image\""
+        )
+    );
     assert!(
         text.contains("name=\"image\"; filename=\"image-0\"\r\nContent-Type: image/png\r\n\r\n")
     );
@@ -96,15 +99,10 @@ fn file_envelope_carries_metadata_then_file_part() {
         "분기 보고서.PDF",
         "application/pdf",
         Bytes::from_static(b"file-payload"),
-    );
-    let metadata = br#"{"type":"file","room":"room-a"}"#;
-    let envelope = file_envelope(
-        "iris-file-test-boundary",
-        metadata,
-        &file,
-        "application/pdf",
     )
-    .expect("envelope");
+    .expect("valid file");
+    let metadata = br#"{"type":"file","room":"room-a"}"#;
+    let envelope = file_envelope("iris-file-test-boundary", metadata, &file).expect("envelope");
     let body = joined(&envelope.chunks);
     assert_eq!(envelope.body_sha256, sha256_hex(&body));
     let expected = format!(
@@ -115,35 +113,36 @@ fn file_envelope_carries_metadata_then_file_part() {
 }
 
 #[test]
-fn reply_file_normalization_matches_iris_contract() {
+fn reply_file_validates_and_normalizes_at_construction() {
     let file = ReplyFile::new(
         "분기 보고서 final.PDF",
         "Application/PDF",
         Bytes::from_static(b"payload"),
-    );
-    assert_eq!(
-        normalize_reply_file(&file).expect("valid"),
-        "application/pdf"
-    );
+    )
+    .expect("valid");
+    assert_eq!(file.content_type().as_str(), "application/pdf");
     let rejected = [
-        ReplyFile::new("a.txt", "text/plain", Bytes::new()),
-        ReplyFile::new(
+        ("a.txt", "text/plain", Bytes::new()),
+        (
             "a.txt",
             "text/plain",
             Bytes::from(vec![0; MAX_SINGLE_FILE_BYTES + 1]),
         ),
-        ReplyFile::new("a\u{85}.txt", "text/plain", Bytes::from_static(b"a")),
-        ReplyFile::new("../a.txt", "text/plain", Bytes::from_static(b"a")),
-        ReplyFile::new("a\".txt", "text/plain", Bytes::from_static(b"a")),
-        ReplyFile::new("a;.txt", "text/plain", Bytes::from_static(b"a")),
-        ReplyFile::new(
+        ("a\u{85}.txt", "text/plain", Bytes::from_static(b"a")),
+        ("../a.txt", "text/plain", Bytes::from_static(b"a")),
+        ("a\".txt", "text/plain", Bytes::from_static(b"a")),
+        ("a;.txt", "text/plain", Bytes::from_static(b"a")),
+        (
             "a.txt",
             "text/plain; charset=utf-8",
             Bytes::from_static(b"a"),
         ),
-        ReplyFile::new("a.txt", "text", Bytes::from_static(b"a")),
+        ("a.txt", "text", Bytes::from_static(b"a")),
     ];
-    for file in rejected {
-        assert!(normalize_reply_file(&file).is_err(), "{file:?}");
+    for (name, content_type, data) in rejected {
+        assert!(
+            ReplyFile::new(name, content_type, data).is_err(),
+            "{name:?} {content_type:?}"
+        );
     }
 }

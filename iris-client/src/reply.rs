@@ -6,7 +6,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::types::ReplyStatusSnapshot;
+use crate::types::{ReplyState, ReplyStatusSnapshot};
 
 pub const REPLY_ADMISSION_RETENTION: Duration = Duration::from_hours(168);
 pub const REPLY_REPLAY_HORIZON_MARGIN: Duration = Duration::from_hours(24);
@@ -17,40 +17,19 @@ pub const REPLY_FAILURE_REASON_ROOM_NOT_JOINED: &str = "room_not_joined";
 
 const REISSUE_SUFFIX_PREFIX: &str = ":r";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReissueError {
+    #[error("iris: reply reissue base clientRequestId is empty")]
     EmptyBase,
+    #[error(
+        "iris: reply reissue generation out of range: generation={generation} max={REPLY_REISSUE_MAX_GENERATIONS}"
+    )]
     GenerationOutOfRange { generation: u32 },
+    #[error("iris: reply reissue base already carries a reissue suffix: base={base:?}")]
     BaseAlreadyReissued { base: String },
+    #[error("iris: validate reissued clientRequestId: {0}")]
     InvalidCandidate(Error),
-}
-
-impl fmt::Display for ReissueError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBase => f.write_str("iris: reply reissue base clientRequestId is empty"),
-            Self::GenerationOutOfRange { generation } => write!(
-                f,
-                "iris: reply reissue generation out of range: generation={generation} max={REPLY_REISSUE_MAX_GENERATIONS}"
-            ),
-            Self::BaseAlreadyReissued { base } => write!(
-                f,
-                "iris: reply reissue base already carries a reissue suffix: base={base:?}"
-            ),
-            Self::InvalidCandidate(error) => {
-                write!(f, "iris: validate reissued clientRequestId: {error}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ReissueError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidCandidate(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 fn has_reissue_suffix(base: &str) -> bool {
@@ -79,55 +58,19 @@ pub fn reissued_client_request_id(base: &str, generation: u32) -> Result<String,
     Ok(candidate)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReissueFailure<E, D> {
-    Rejected {
-        generation: u32,
-        error: E,
-    },
-    Exhausted {
-        error: E,
-    },
+    #[error("iris: reply send failed at reissue generation {generation}: {error}")]
+    Rejected { generation: u32, error: E },
+    #[error("iris: reply reissue generations exhausted: {error}")]
+    Exhausted { error: E },
+    #[error("iris: derive reissued clientRequestId generation={generation}: {error}")]
     Underivable {
         generation: u32,
         conflict: E,
         error: D,
     },
-}
-
-impl<E: fmt::Display, D: fmt::Display> fmt::Display for ReissueFailure<E, D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { generation, error } => {
-                write!(
-                    f,
-                    "iris: reply send failed at reissue generation {generation}: {error}"
-                )
-            }
-            Self::Exhausted { error } => {
-                write!(f, "iris: reply reissue generations exhausted: {error}")
-            }
-            Self::Underivable {
-                generation, error, ..
-            } => write!(
-                f,
-                "iris: derive reissued clientRequestId generation={generation}: {error}"
-            ),
-        }
-    }
-}
-
-impl<E, D> std::error::Error for ReissueFailure<E, D>
-where
-    E: std::error::Error + 'static,
-    D: std::error::Error + 'static,
-{
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Rejected { error, .. } | Self::Exhausted { error } => Some(error),
-            Self::Underivable { error, .. } => Some(error),
-        }
-    }
 }
 
 pub async fn send_with_reissue<T, E, D, Fut>(
@@ -139,6 +82,7 @@ pub async fn send_with_reissue<T, E, D, Fut>(
 where
     Fut: Future<Output = Result<T, E>>,
 {
+    let base = base.trim();
     let mut client_request_id = base.to_owned();
     let mut generation = 0;
     loop {
@@ -167,6 +111,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ReplyStatusClass {
     Pending,
     HandoffCompleted,
@@ -191,16 +136,16 @@ impl fmt::Display for ReplyStatusClass {
     }
 }
 
-pub fn classify_reply_status(state: &str) -> ReplyStatusClass {
+pub const fn classify_reply_status(state: &ReplyState) -> ReplyStatusClass {
     match state {
-        "queued" | "preparing" | "prepared" | "sending" => ReplyStatusClass::Pending,
-        "handoff_completed" => ReplyStatusClass::HandoffCompleted,
-        "failed" => ReplyStatusClass::Failed,
-        _ => ReplyStatusClass::Unknown,
+        ReplyState::Queued | ReplyState::InFlight => ReplyStatusClass::Pending,
+        ReplyState::HandoffCompleted => ReplyStatusClass::HandoffCompleted,
+        ReplyState::Failed => ReplyStatusClass::Failed,
+        ReplyState::Unknown(_) => ReplyStatusClass::Unknown,
     }
 }
 
 pub fn reply_status_room_not_joined(snapshot: &ReplyStatusSnapshot) -> bool {
-    snapshot.state == ReplyStatusClass::Failed.as_str()
+    snapshot.state == ReplyState::Failed
         && snapshot.reason.as_deref() == Some(REPLY_FAILURE_REASON_ROOM_NOT_JOINED)
 }
