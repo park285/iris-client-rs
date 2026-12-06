@@ -106,7 +106,7 @@ async fn trailer_must_be_bounded_whitespace() {
             .await;
     let error = status_of(&excess).await.expect_err("excess trailer");
     assert!(
-        error.is_response_too_large() && error.is_transport(),
+        error.is_response_too_large() && error.is_transport() && !error.is_retryable(),
         "{error}"
     );
     let second = serve_protected(|_| async {
@@ -115,13 +115,46 @@ async fn trailer_must_be_bounded_whitespace() {
     .await;
     let error = status_of(&second).await.expect_err("second value");
     assert!(
-        error.is(Sentinel::UnexpectedResponseBytes) && error.is_transport(),
+        error.is(Sentinel::UnexpectedResponseBytes)
+            && error.is_transport()
+            && !error.is_retryable(),
         "{error}"
     );
     let newlines =
         serve_protected(|_| async { Reply::json(200, format!("{STATUS}{}", "\n".repeat(64))) })
             .await;
     status_of(&newlines).await.expect("whitespace trailer");
+}
+
+#[tokio::test]
+async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
+    let get = serve_protected(|_| async { Reply::json(200, format!("{STATUS} trailing")) }).await;
+    let error = status_of(&get).await.expect_err("trailing get bytes");
+    assert!(
+        error.is(Sentinel::UnexpectedResponseBytes)
+            && error.is_transport()
+            && !error.is_retryable(),
+        "{error}"
+    );
+    assert!(
+        error
+            .transport_error()
+            .is_some_and(|transport| transport.idempotent)
+    );
+    let post =
+        serve_protected(|_| async { Reply::json(200, format!("{ACCEPTED} trailing")) }).await;
+    let error = reply_of(&post).await.expect_err("trailing post bytes");
+    assert!(
+        error.is(Sentinel::UnexpectedResponseBytes)
+            && error.is_transport()
+            && !error.is_retryable(),
+        "{error}"
+    );
+    assert!(
+        error
+            .transport_error()
+            .is_some_and(|transport| transport.idempotent)
+    );
 }
 
 #[tokio::test]
