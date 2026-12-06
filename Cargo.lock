@@ -429,18 +429,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
-name = "httputil"
-version = "0.1.0"
-source = "git+https://github.com/park285/shared-rs.git?rev=fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2#fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2"
-dependencies = [
- "aws-lc-rs",
- "bytes",
- "http-body",
- "http-body-util",
- "subtle",
-]
-
-[[package]]
 name = "hyper"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,7 +463,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "iris-client"
+name = "iris-client-rs"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -487,11 +475,11 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
- "httputil",
  "hyper",
  "hyper-util",
- "iris-h3",
- "jsonv",
+ "iris-shared-h3",
+ "iris-shared-httputil",
+ "iris-shared-jsonv",
  "quinn",
  "rcgen",
  "rustls",
@@ -504,9 +492,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "iris-h3"
+name = "iris-shared-h3"
 version = "0.1.0"
-source = "git+https://github.com/park285/shared-rs.git?rev=fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2#fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb06d1ade2b158dc920ced54252c8d98983f2a3b745db58a50e05f0f9a599745"
 dependencies = [
  "bytes",
  "h3",
@@ -521,6 +510,25 @@ dependencies = [
  "tracing",
  "x509-parser",
 ]
+
+[[package]]
+name = "iris-shared-httputil"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a24b6547df3ca164fc2a4a69d38b8fb03f29ba50f771b7eaca4f628b84fa464"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "http-body",
+ "http-body-util",
+ "subtle",
+]
+
+[[package]]
+name = "iris-shared-jsonv"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a963f5cbade30b0744910559db3ead492d94dcee502f0aca4205d6ebbb59f"
 
 [[package]]
 name = "itoa"
@@ -548,11 +556,6 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "jsonv"
-version = "0.1.0"
-source = "git+https://github.com/park285/shared-rs.git?rev=fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2#fe84b266c3fccbaafd0dc903d9dbaee6b356ecc2"
 
 [[package]]
 name = "lazy_static"
