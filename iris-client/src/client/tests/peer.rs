@@ -229,8 +229,16 @@ async fn answer(reply: Reply, stream: &mut Stream, quic: &quinn::Connection) {
     if !body.is_empty() {
         let _ = stream.send_data(body).await;
     }
+    finish_stream(ending, stream).await;
+}
+
+async fn finish_stream(ending: Ending, stream: &mut Stream) {
     match ending {
         Ending::Complete => {
+            let _ = stream.finish().await;
+        }
+        Ending::DelayComplete => {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let _ = stream.finish().await;
         }
         Ending::Stall => pending::<()>().await,

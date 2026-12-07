@@ -19,7 +19,7 @@ Usage: verify-tools.sh <command> [args...]
   tla2tools-path            print the pinned tla2tools.jar path
   tlc SPEC.tla [CONFIG.cfg] run TLC on one model (default config: SPEC with .cfg)
   lake [args...]            run Lake under the pinned elan
-  formal                    run verification/tla/<Model>/<Model>.tla with each .cfg there; lake build --wfail and the axiom audit in verification/lean/<Project>
+  formal [--update-seal]    run verification/tla/<Model>/*.cfg (0), mutations/*.cfg (12), Lean builds, and verify/update seal.sha256
 EOF
   exit 2
 }
@@ -241,8 +241,78 @@ lean_modules() {
   done < <(cd "$lib" && find . -type f -name '*.olean' -print | sed -e 's|^\./||' -e 's|\.olean$||' -e 's|/|.|g' | sort)
 }
 
+seal_entry_hash() {
+  local entry="$1" pkg pkg_list repo_real target_real
+  if [[ "$entry" == cargo-lock:* ]]; then
+    pkg="${entry#cargo-lock:}"
+    [[ -f "$REPO_ROOT/Cargo.lock" ]] || { printf 'verify-tools: missing Cargo.lock for %s\n' "$entry" >&2; return 1; }
+    pkg_list="$(awk -v target="$pkg" '
+      $0 == "[[package]]" { name = "" }
+      /^name = "/ { name = substr($0, 9, length($0) - 9) }
+      /^version = "/ && name == target {
+        ver = substr($0, 12, length($0) - 12)
+        printf "%s@%s\n", name, ver
+        found = 1
+      }
+      END { if (!found) exit 1 }
+    ' "$REPO_ROOT/Cargo.lock")" || {
+      printf 'verify-tools: missing cargo-lock entry %s\n' "$entry" >&2
+      return 1
+    }
+    printf '%s\n' "$pkg_list" | sort -u | sha256sum | awk '{print $1}'
+  else
+    [[ ! -L "$REPO_ROOT/$entry" && -f "$REPO_ROOT/$entry" ]] || { printf 'verify-tools: missing sealed target %s\n' "$entry" >&2; return 1; }
+    repo_real="$(realpath -e -- "$REPO_ROOT")" || return 1
+    target_real="$(realpath -e -- "$REPO_ROOT/$entry")" || return 1
+    [[ "$target_real" == "$repo_real"/* ]] || { printf 'verify-tools: sealed target escapes repository %s\n' "$entry" >&2; return 1; }
+    sha256sum < "$REPO_ROOT/$entry" | awk '{print $1}'
+  fi
+}
+
+check_seal_file() {
+  local seal="$1" update="$2" line expected entry actual tmp="" status=0 count=0
+  if ((update == 1)); then
+    tmp="$(mktemp "$(dirname -- "$seal")/.seal.XXXXXX")"
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    expected="${line%%  *}"
+    entry="${line#*  }"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$expected" == "$line" || -z "$entry" || "$entry" == /* || "/$entry/" == */../* ]]; then
+      printf 'verify-tools: malformed seal line in %s: %s\n' "${seal#"$REPO_ROOT"/}" "$line" >&2
+      [[ -n "$tmp" ]] && rm -f -- "$tmp"
+      return 1
+    fi
+    count=$((count + 1))
+    actual="$(seal_entry_hash "$entry")" || { [[ -n "$tmp" ]] && rm -f -- "$tmp"; return 1; }
+    if ((update == 1)); then
+      printf '%s  %s\n' "$actual" "$entry" >> "$tmp"
+    elif [[ "$actual" != "$expected" ]]; then
+      printf 'verify-tools: seal mismatch for %s in %s\n' "$entry" "${seal#"$REPO_ROOT"/}" >&2
+      status=1
+    fi
+  done < "$seal"
+  if ((count == 0)); then
+    printf 'verify-tools: empty seal file %s\n' "${seal#"$REPO_ROOT"/}" >&2
+    [[ -n "$tmp" ]] && rm -f -- "$tmp"
+    return 1
+  fi
+  if ((update == 1)); then
+    chmod 0644 -- "$tmp"
+    mv -f -- "$tmp" "$seal"
+  fi
+  return "$status"
+}
+
 run_formal() {
-  local model name config project modules=() ran=0 status=0
+  local update_seal=0 model name config mut project modules=() ran=0 status=0 mut_status seal
+  while (($# > 0)); do
+    case "$1" in
+      --update-seal) update_seal=1 ;;
+      *) usage ;;
+    esac
+    shift
+  done
   for model in "$REPO_ROOT"/verification/tla/*/; do
     [[ -d "$model" ]] || continue
     name="$(basename -- "$model")"
@@ -256,6 +326,18 @@ run_formal() {
       printf 'verify-tools: TLC %s%s.tla %s\n' "${model#"$REPO_ROOT"/}" "$name" "${config##*/}"
       run_tlc "$model$name.tla" "$config" || status=1
     done
+    if [[ -d "${model}mutations" ]]; then
+      for mut in "${model}mutations/"*.cfg; do
+        [[ -f "$mut" ]] || continue
+        printf 'verify-tools: TLC mutation %s%s.tla mutations/%s (expect exit 12)\n' "${model#"$REPO_ROOT"/}" "$name" "${mut##*/}"
+        mut_status=0
+        run_tlc "$model$name.tla" "$mut" || mut_status=$?
+        if ((mut_status != 12)); then
+          printf 'verify-tools: mutation %s exited %d, want 12\n' "${mut#"$REPO_ROOT"/}" "$mut_status" >&2
+          status=1
+        fi
+      done
+    fi
   done
   for project in "$REPO_ROOT"/verification/lean/*/; do
     [[ -d "$project" ]] || continue
@@ -278,6 +360,15 @@ run_formal() {
       status=1
     fi
   done
+  for seal in "$REPO_ROOT"/verification/tla/*/seal.sha256 "$REPO_ROOT"/verification/lean/*/seal.sha256; do
+    [[ -f "$seal" ]] || continue
+    ran=1
+    if ((update_seal == 1 && status != 0)); then
+      printf 'verify-tools: skipping --update-seal due to prior failure\n' >&2
+      break
+    fi
+    check_seal_file "$seal" "$update_seal" || status=1
+  done
   ((ran == 1 || status != 0)) || printf 'verify-tools: no formal verification under %s/verification\n' "$REPO_ROOT"
   return "$status"
 }
@@ -291,6 +382,6 @@ case "$command" in
   tla2tools-path) [[ $# -eq 0 ]] || usage; tla2tools_jar ;;
   tlc) [[ $# -ge 1 && $# -le 2 ]] || usage; run_tlc "$@" ;;
   lake) run_lake "$@" ;;
-  formal) [[ $# -eq 0 ]] || usage; run_formal ;;
+  formal) run_formal "$@" ;;
   *) usage ;;
 esac

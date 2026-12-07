@@ -31,7 +31,7 @@ use crate::transport::{Body, Incoming, Outgoing};
 pub const TYPED_RESPONSE_MAX_BYTES: usize = 16 << 20;
 pub const STRICT_RESPONSE_MAX_BYTES: usize = 1 << 20;
 const TRAILER_MAX_BYTES: usize = 512;
-const SUCCESS_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+const SUCCESS_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_BODY_PARSE_MAX: usize = 64 << 10;
 const ERROR_BODY_MAX: usize = 512;
 const ERROR_CODE_MAX: usize = 128;

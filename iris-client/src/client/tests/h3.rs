@@ -263,6 +263,27 @@ async fn unspecified_addresses_are_rejected_before_the_guard() {
 }
 
 #[tokio::test]
+async fn delayed_h3_fin_within_drain_budget_succeeds() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            Reply::json(
+                200,
+                r#"{"requestId":"r1","state":"queued","updatedAtEpochMs":1}"#,
+            )
+            .delayed_fin()
+        })
+    });
+    let status = server
+        .client()
+        .get_reply_status("r1")
+        .await
+        .expect("delayed h3 fin succeeds");
+    assert_eq!(status.state, crate::types::ReplyState::Queued);
+}
+
+#[tokio::test]
 async fn stalled_h3_response_drain_is_time_bounded() {
     let server = serve_h3(|turn| {
         ready(if turn.request.is_discovery() {
@@ -282,7 +303,7 @@ async fn stalled_h3_response_drain_is_time_bounded() {
         .await
         .expect_err("drain timeout");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );

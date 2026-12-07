@@ -191,12 +191,18 @@ async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
 }
 
 #[tokio::test]
+async fn delayed_fin_within_drain_budget_succeeds_over_http1() {
+    let server = serve_protected(|_| async { Reply::json(200, STATUS).delayed_fin() }).await;
+    status_of(&server).await.expect("delayed fin succeeds");
+}
+
+#[tokio::test]
 async fn stalled_trailer_drain_is_time_bounded() {
     let server = serve_protected(|_| async { Reply::json(200, STATUS).stalled() }).await;
     let started = Instant::now();
     let error = status_of(&server).await.expect_err("drain timeout");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );

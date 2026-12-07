@@ -23,7 +23,7 @@ httpdate = "1.0.3"
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 httputil = { package = "iris-shared-httputil", version = "0.2.0" }
-iris-h3 = { package = "iris-shared-h3", version = "0.2.0" }
+iris-h3 = { package = "iris-shared-h3", version = "0.3.0" }
 jsonv = { package = "iris-shared-jsonv", version = "0.2.0" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
