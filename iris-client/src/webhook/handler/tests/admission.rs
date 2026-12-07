@@ -7,7 +7,7 @@ use http::{HeaderValue, StatusCode, header};
 use super::{
     ACCEPTED, BAD_REQUEST, Behavior, DUPLICATE, ENQUEUE_FAILURE, Fixture, NonceBehavior, REQUESTED,
     TOKEN, UNAUTHORIZED, VALID_BODY, VALID_ID, client_request, get_request, now_ms, server_request,
-    signed, unsigned_request, with_header,
+    signed, signed_at, unsigned_request, with_header,
 };
 use crate::webhook::{EventPayload, MessageJson};
 use crate::webhooksign::sign_with;
@@ -212,8 +212,9 @@ async fn a_non_utf8_content_type_is_unsupported_media() {
 #[tokio::test]
 async fn unsupported_media_and_malformed_body_skip_admission() {
     let fixture = Fixture::new();
+    let timestamp = now_ms();
     let request = with_header(
-        signed(VALID_BODY, VALID_ID, "n1"),
+        signed_at(VALID_BODY, VALID_ID, "n1", timestamp),
         &header::CONTENT_TYPE,
         "text/plain",
     );
@@ -224,11 +225,44 @@ async fn unsupported_media_and_malformed_body_skip_admission() {
     assert_eq!(fixture.nonce_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         fixture
+            .status(signed_at(VALID_BODY, VALID_ID, "n1", timestamp))
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
             .status(signed("{invalid-json", "mid-early", "n2"))
             .await,
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(fixture.admission_count(), 0);
+    assert_eq!(fixture.admission_count(), 1);
+}
+
+#[tokio::test]
+async fn unauthorized_beats_unsupported_media_without_consuming_nonce() {
+    let fixture = Fixture::new();
+    let mut unsigned_plain = unsigned_request();
+    unsigned_plain.headers_mut().remove(header::CONTENT_TYPE);
+    assert_eq!(
+        fixture.status(unsigned_plain).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut bad_sig_plain = with_header(
+        signed(VALID_BODY, VALID_ID, "n-bad-sig"),
+        &header::CONTENT_TYPE,
+        "text/plain",
+    );
+    bad_sig_plain.headers_mut().insert(
+        crate::hmac::IRIS_SIGNATURE,
+        HeaderValue::from_static("deadbeef"),
+    );
+    assert_eq!(
+        fixture.status(bad_sig_plain).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(fixture.nonce_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.counters.unauthorized.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

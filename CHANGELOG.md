@@ -2,6 +2,11 @@
 
 ## 미출시
 
+## v0.3.0 - 2026-12-07
+
+- `iris-shared-h3` `0.3.0`으로 올려 `DialGuard` 가드 통합 및 스트림 개방 뒤 본문 포함 `POST` 재시도 차단, `load_trust_anchors` CA 검증(`CA:TRUE` + `keyCertSign`)을 반영함(공개 `iris-shared-h3` 재노출 타입 MINOR 범프).
+- HTTP/3 응답 헤더 상한·트레일러·리다이렉트 거부 마스킹·`webhook` body 타임아웃·nonce 검사 테스트 결정성을 보강하고 검증 자산(`verify-tools.sh`)을 동기화함. Fallback delta: none.
+
 ## v0.2.0 - 2026-12-07
 
 - Go 내부 동작 동등성 심(shim)과 오라클을 폐기하고 Rust 네이티브 `v0.2.0` SDK로 전환함(공개 API·계약 변경).
@@ -16,8 +21,3 @@
 - 스택 CI Python 런타임 계약(`.python-version`, `.github/actions/python-runtime`, `scripts/ci/python-runner.sh`·`python-runtime.sh`, `Makefile`·`ci.yml`)을 복구함(`#4`).
 - `chatbotgo` 테스트 픽스처를 `chatbotrs` 정본으로 갱신함(`#5`).
 - `gate-versions.toml` 정본에 맞춰 CI `uv` 버전을 `0.13.13`으로 올림(`#6`).
-
-## v0.1.2 - 2026-12-06
-
-- `TransportError`의 재시도 분류에서 비재시도 센티널을 제외함(`#1`).
-- 내부 의존 크레이트(`iris-shared-httputil`, `iris-shared-h3`, `iris-shared-jsonv`)를 `0.1.2`로 갱신함.

@@ -37,12 +37,12 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 
 ## 동작 세부 규칙
 
-- 요청 취소는 별도 컨텍스트 대신 future를 drop해 처리하며 시도마다 `timeout`을 적용합니다. `ClientBuilder`, `DialGuardOptions`, `HandlerBuilder`는 `Duration::ZERO`를 명시적으로 거부합니다.
+- 요청 취소는 별도 컨텍스트 대신 future를 drop해 처리하며 호출마다 `timeout` 기반 단일 `deadline`을 epoch 탐색·갱신·전송·응답 디코드 전체에 공유합니다. `ClientBuilder`, `DialGuardOptions`, `HandlerBuilder`는 `Duration::ZERO`를 명시적으로 거부합니다.
 - `ReplyFile`은 메모리 `Bytes`를 전송하며 생성 시 파일명·크기·MIME(`MediaContentType`)를 검증합니다. `send_multiple_images`는 이미지를 `&[Bytes]`로 빌립니다.
 - 생략 가능한 조회 값은 `Option`으로 받습니다(`Option<NonZeroU32>` 등). `get_members_with_profile_refresh`는 `profile_user_id`를 항상 보냅니다.
 - `h3_ca_cert_file`은 `impl Into<PathBuf>`를 받으며 설정하지 않으면 H3 클라이언트를 만들지 않습니다.
 - 시스템 시계가 Unix epoch보다 앞서면 0으로 서명하지 않고 오류를 돌려줍니다.
-- webhook 수락기(admitter)가 오류를 내거나 제한 시간을 넘기면 503 응답과 함께 `tracing` 경고를 남깁니다. UTF-8이 아닌 헤더 값은 없는 값으로 보며, `Content-Type` 미충족 시 Nonce를 소진하지 않고 `415`를 반환합니다.
+- webhook 수락기(admitter)가 오류를 내거나 제한 시간을 넘기면 503 응답과 함께 `tracing` 경고를 남깁니다. UTF-8이 아닌 헤더 값은 없는 값으로 보며, 미인증 요청에는 `401`을 우선 반환하고 서명 검증 이후 `Content-Type` 미충족 시 Nonce를 소진하지 않고 `415`를 반환합니다.
 - 요청에 `Accept-Encoding`·`User-Agent`를 자동으로 넣지 않으며 로그는 `tracing`으로 남깁니다.
 - `/reply`는 한 번만 보냅니다. 429 응답이나 전송 오류 재시도는 `Error::is_retryable`과 `HttpError::retry_after()`를 보는 호출부가 정합니다. `Client::close` 이후 오류는 `Error::is_closed()`가 참이고 `is_retryable()`은 거짓입니다.
 - `Error`는 `thiserror` 기반 대수적 `#[non_exhaustive] ErrorKind`를 사용하며 `Display`에 전체 원인 체인을 출력합니다(`chain_text` 재노출). `HttpError`·`TransportError`의 `url()`·`body()`는 생성 시점에 비밀 값을 마스킹해 저장합니다.

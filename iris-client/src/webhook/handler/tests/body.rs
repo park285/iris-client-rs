@@ -156,10 +156,12 @@ async fn body_read_failures_reject_before_nonce_and_admission() {
 }
 
 async fn h3_handshake_timeout() -> iris_h3::Error {
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("certificate")
-        .cert
-        .pem();
+    let key = rcgen::KeyPair::generate().expect("CA key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("CA params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let certificate = params.self_signed(&key).expect("certificate").pem();
     let roots = iris_h3::parse_trust_anchors(certificate.as_bytes()).expect("trust anchors");
     let config = iris_h3::client_config(&roots, iris_h3::QuicSettings::STACK).expect("config");
     let silent = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("peer");

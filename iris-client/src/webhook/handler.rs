@@ -221,6 +221,7 @@ enum NonceOutcome {
 
 enum Outcome<'a> {
     Accept(Slot<'a>),
+    UnsupportedMediaType,
     Reject,
     Unavailable,
     Closed,
@@ -332,9 +333,6 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if parts.method != Method::POST {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        if !is_json_request(parts) {
-            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        }
         self.authorize(parts, body).await
     }
 
@@ -351,6 +349,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             let body = self.read_body(body).await?;
             match self.authorize_body(parts, &signed, &body).await {
                 Outcome::Accept(slot) => return Ok((body, signed.message_id, slot)),
+                Outcome::UnsupportedMediaType => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
                 Outcome::Unavailable => return Err(StatusCode::SERVICE_UNAVAILABLE),
                 Outcome::Closed => {
                     self.metrics.observe_enqueue_failure();
@@ -446,6 +445,9 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         self.diagnostics
             .v3_validated
             .fetch_add(1, Ordering::Relaxed);
+        if !is_json_request(parts) {
+            return Outcome::UnsupportedMediaType;
+        }
         let Some(slot) = self.lifecycle.enter() else {
             return Outcome::Closed;
         };

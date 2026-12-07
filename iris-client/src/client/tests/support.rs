@@ -123,6 +123,7 @@ impl Recorded {
 #[derive(Clone, Copy, Debug)]
 pub enum Ending {
     Complete,
+    DelayComplete,
     Stall,
     Fail,
 }
@@ -147,6 +148,7 @@ impl Body for ScriptBody {
         }
         match self.ending {
             Ending::Complete => Poll::Ready(None),
+            Ending::DelayComplete => self.flushed.as_mut().poll(context).map(|()| None),
             Ending::Stall => Poll::Pending,
             Ending::Fail => self
                 .flushed
@@ -163,7 +165,7 @@ impl Body for ScriptBody {
     fn size_hint(&self) -> SizeHint {
         match self.ending {
             Ending::Complete => SizeHint::with_exact(self.length),
-            Ending::Stall | Ending::Fail => SizeHint::default(),
+            Ending::DelayComplete | Ending::Stall | Ending::Fail => SizeHint::default(),
         }
     }
 }
@@ -203,6 +205,10 @@ impl Reply {
         self
     }
 
+    pub fn delayed_fin(self) -> Self {
+        self.ending(Ending::DelayComplete)
+    }
+
     pub fn stalled(self) -> Self {
         self.ending(Ending::Stall)
     }
@@ -236,7 +242,10 @@ impl Reply {
             length: body.len() as u64,
             data: (!body.is_empty()).then_some(body),
             ending,
-            flushed: Box::pin(tokio::time::sleep(Duration::from_millis(20))),
+            flushed: Box::pin(tokio::time::sleep(match ending {
+                Ending::DelayComplete => Duration::from_millis(150),
+                _ => Duration::from_millis(20),
+            })),
         });
         *response.status_mut() = status;
         response.headers_mut().extend(headers);
