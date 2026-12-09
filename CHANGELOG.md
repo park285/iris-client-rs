@@ -4,6 +4,7 @@
 
 ## v0.3.1 - 2026-12-09
 
+- `deps`: 잠금 파일의 serde·serde_core·serde_derive를 yank된 1.0.229에서 1.0.230으로, `iris-shared-httputil`을 0.2.1로 올림. Fallback delta: none.
 - **서명 계산과 웹훅 서명 비교의 aws-lc-rs 고정 비용 축소:** `Transcript::sign`과 `WebhookTranscript::sign`이 정규화한 서명 입력을 한 버퍼에 모아 HMAC에 한 번 넣습니다(x86_64 웹훅 서명 558→495ns, 요청 서명 357→341ns). `webhook` 핸들러는 길이가 공개된 본문 해시와 서명 hex를 `aws_lc_rs::constant_time::verify_slices_are_equal`로 직접 비교해, 비교마다 HMAC 블라인딩 두 번을 하던 `httputil::constant_time_eq` 호출을 없앴습니다(x86_64 비교 한 번당 약 446ns). 상태 조회를 포함한 GET 요청은 오류 메시지에 쓸 URL을 요청마다 미리 만들지 않고 전송이 실패했을 때만 만듭니다(오류 문자열은 같음). 서명 값과 수락·거절 판정은 같습니다. Fallback delta: none.
 - **웹훅 서명 헤더 복사 제거:** `webhook` 핸들러가 서명 헤더 5개(시각·nonce·서명·본문 해시·메시지 ID)를 요청마다 `String`으로 복사하지 않고 요청 헤더를 빌려 쓰며, nonce 중복 확인 키를 할당 한 번으로 만듭니다(요청 1건당 할당 6개 감소, 재지 않음). nonce 키 문자열과 판정은 같습니다. Fallback delta: none.
 - **`dial_guard` 시험의 간헐 실패 수정:** DNS 갱신 실패 경고를 내는 시험이 셋인데 그중 하나만 tracing 구독자를 설치해, 병렬 실행 때 경고 callsite가 구독자 없는 스레드에서 먼저 등록되면 `Interest::never`로 굳어 경고 수집 시험이 실패했습니다(변경 전 코드에서 8스레드 200회 중 114회 실패). 경고를 내는 시험마다 수집 구독자를 설치해 300회 연속 통과했습니다. Fallback delta: none.
