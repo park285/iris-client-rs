@@ -2,6 +2,8 @@
 
 ## 미출시
 
+- **Go 퇴역 잔재 정리:** 메타에서 동기화하는 ast-grep 규칙 `.ast-grep/rules/no-comments.yml`에서 Go 블록(`no-comments-go`)을 지웠습니다. Fallback delta: none.
+
 ## v0.3.1 - 2026-12-09
 
 - `deps`: 잠금 파일의 serde·serde_core·serde_derive를 yank된 1.0.229에서 1.0.230으로, `iris-shared-httputil`을 0.2.1로 올림. Fallback delta: none.
