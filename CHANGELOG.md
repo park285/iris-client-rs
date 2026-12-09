@@ -2,6 +2,9 @@
 
 ## 미출시
 
+- **Go 퇴역 잔재 정리:** 메타에서 동기화하는 ast-grep 규칙 `.ast-grep/rules/no-comments.yml`에서 Go 블록(`no-comments-go`)을 지웠습니다. Fallback delta: none.
+- **전환 뒤 남은 검사·Go 문구 정리:** `scripts/ci/cargo-clippy-gate.py`의 파일 800줄 한도를 지웠습니다. `hmac`·`webhooksign`·`client/exchange`·`error`의 Go `fmt.Errorf`식 중복 오류 접두를 한 번만 붙이도록 줄였습니다. 오류 문구와 JSON 필드 순서를 문자열로 고정하던 시험은 `ErrorKind`와 구조화 메서드(`is_transport`, `is_not_sent`, `is_deadline_exceeded`, `is_retryable`), `serde_json::Value` 비교로 바꿨습니다. 소비자(hololive-bot, chat-bot-rs, iris-console)는 오류 문자열이 아니라 구조화 메서드만 씁니다. 와이어 JSON, HMAC v3·웹훅 서명 계약은 그대로이고 오류의 `Display` 문구만 짧아졌습니다. Fallback delta: none.
+
 ## v0.3.1 - 2026-12-09
 
 - `deps`: 잠금 파일의 serde·serde_core·serde_derive를 yank된 1.0.229에서 1.0.230으로, `iris-shared-httputil`을 0.2.1로 올림. Fallback delta: none.
