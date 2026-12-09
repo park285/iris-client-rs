@@ -120,7 +120,7 @@ pub fn redirect_refusal(base: &BaseEndpoint, incoming: &Incoming) -> Option<Erro
 }
 
 fn target_error(error: TargetError) -> Error {
-    const PREFIX: &str = "sign iris request: sign request: canonical target";
+    const PREFIX: &str = "sign iris request";
     match error {
         TargetError::DuplicateQueryKey => {
             Error::from_kind(ErrorKind::DuplicateQueryKey).context(PREFIX)

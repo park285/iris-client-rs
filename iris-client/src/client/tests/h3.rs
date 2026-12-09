@@ -60,7 +60,7 @@ impl DialGuard for Stalled {
 }
 
 #[tokio::test]
-async fn a_guard_past_the_deadline_is_classified_like_go() {
+async fn a_guard_past_the_deadline_classifies_ping_and_reply_errors() {
     let ca = authority();
     let client = Client::builder()
         .base_url("https://localhost:443")
@@ -71,13 +71,22 @@ async fn a_guard_past_the_deadline_is_classified_like_go() {
         .build()
         .expect("client");
     let ping = client.ping().await.expect_err("ping deadline");
-    assert!(ping.is_transport() && !ping.is_not_sent(), "{ping}");
+    assert!(
+        ping.is_transport() && !ping.is_not_sent() && ping.is_deadline_exceeded(),
+        "{ping}"
+    );
     let options = TextOptions::new().with_client_request_id("chatbotrs:log-43:reply-v1");
     let reply = client
         .send_message("room-a", "hello", &options)
         .await
         .expect_err("reply deadline");
-    assert!(reply.is_not_sent() && !reply.is_transport(), "{reply}");
+    assert!(
+        reply.is_not_sent()
+            && !reply.is_transport()
+            && reply.is_deadline_exceeded()
+            && reply.is_retryable(),
+        "{reply}"
+    );
 }
 
 #[derive(Default)]

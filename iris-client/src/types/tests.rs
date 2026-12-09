@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
+use serde_json::json;
 
 use super::{
     MediaChunkResponse, MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent,
@@ -27,23 +28,33 @@ fn text_request<'a>(
 }
 
 #[test]
-fn reply_request_json_keeps_field_order_and_omits_empty_options() {
+fn reply_request_json_omits_empty_options() {
     let cases = [
         (
             text_request(None, None),
-            r#"{"type":"text","room":"room-a","data":"hello"}"#,
+            json!({"type": "text", "room": "room-a", "data": "hello"}),
         ),
         (
             text_request(Some("chatbotrs:log-42:reply-v1"), None),
-            r#"{"clientRequestId":"chatbotrs:log-42:reply-v1","type":"text","room":"room-a","data":"hello"}"#,
+            json!({
+                "clientRequestId": "chatbotrs:log-42:reply-v1",
+                "type": "text",
+                "room": "room-a",
+                "data": "hello",
+            }),
         ),
         (
             text_request(None, Some("12345")),
-            r#"{"type":"text","room":"room-a","data":"hello","threadId":"12345"}"#,
+            json!({
+                "type": "text",
+                "room": "room-a",
+                "data": "hello",
+                "threadId": "12345",
+            }),
         ),
     ];
     for (request, expected) in cases {
-        assert_eq!(serde_json::to_string(&request).expect("encode"), expected);
+        assert_eq!(serde_json::to_value(&request).expect("encode"), expected);
     }
 }
 

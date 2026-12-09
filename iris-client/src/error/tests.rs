@@ -304,11 +304,11 @@ fn closed_transport_is_never_retryable() {
 #[test]
 fn display_prints_full_chain_without_source_duplication() {
     let cause = http(503, None).context("fetch epoch");
-    let error = Error::not_sent("fetch epoch", Some(cause)).context("send reply");
+    let error = Error::not_sent("", Some(cause)).context("send reply");
     let rendered = error.to_string();
     assert_eq!(
         rendered,
-        "send reply: iris: request not sent: fetch epoch: fetch epoch: iris /reply returned 503"
+        "send reply: fetch epoch: iris /reply returned 503"
     );
     assert_eq!(chain_text(&error), rendered);
     assert!(std::error::Error::source(&error).is_none());
@@ -322,4 +322,35 @@ fn display_prints_full_chain_without_source_duplication() {
     );
     assert_eq!(chain_text(&caused), caused.to_string());
     assert!(std::error::Error::source(&caused).is_none());
+}
+
+#[test]
+fn wrapped_error_kinds_format_without_redundant_prefixes() {
+    let cases = [
+        (
+            Error::not_sent("resolve host", Some(http(503, None))).context("send reply"),
+            "send reply: resolve host: iris /reply returned 503",
+        ),
+        (Error::not_sent("", None), "iris: request not sent"),
+        (
+            Error::not_sent("blocked", None),
+            "iris: request not sent: blocked",
+        ),
+        (Error::closed(None), "iris: client is closed"),
+        (
+            Error::closed(Some(Error::message("h3 client closed"))),
+            "h3 client closed",
+        ),
+        (
+            Error::h3_egress_denied(true, None),
+            "iris: H3 egress denied",
+        ),
+        (
+            Error::h3_egress_denied(true, Some(Error::message("blocked"))),
+            "blocked",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.to_string(), expected);
+    }
 }

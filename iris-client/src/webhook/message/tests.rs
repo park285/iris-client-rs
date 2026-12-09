@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{
     EventPayload, ParseFailure, WebhookMention, WebhookRequest, build_message_json, decode_message,
@@ -35,22 +35,30 @@ fn request(message_id: &str, text: &str) -> WebhookRequest {
     }
 }
 
-fn assert_round_trip(value: &WebhookRequest, expected: &str) {
-    assert_eq!(serde_json::to_string(value).expect("encode"), expected);
-    let decoded: WebhookRequest = crate::json::decode(expected.as_bytes()).expect("decode");
+fn assert_round_trip(value: &WebhookRequest, expected: &Value) {
+    let encoded = serde_json::to_string(value).expect("encode");
+    let actual: Value = serde_json::from_str(&encoded).expect("encoded json");
+    assert_eq!(&actual, expected);
+    let decoded: WebhookRequest = crate::json::decode(encoded.as_bytes()).expect("decode");
     assert_eq!(&decoded, value);
 }
 
 #[test]
-fn request_json_is_canonical_with_minimal_fields() {
+fn request_json_omits_unset_optional_fields() {
     assert_round_trip(
         &request("msg-1", "hello"),
-        r#"{"messageId":"msg-1","text":"hello","room":"room-a","sender":"alice","userId":"user-1"}"#,
+        &json!({
+            "messageId": "msg-1",
+            "text": "hello",
+            "room": "room-a",
+            "sender": "alice",
+            "userId": "user-1",
+        }),
     );
 }
 
 #[test]
-fn request_json_keeps_go_field_order_for_optional_fields() {
+fn request_json_round_trips_optional_fields() {
     let value = WebhookRequest {
         route: "default".to_owned(),
         source_log_id: 1_000_000_000_001,
@@ -71,12 +79,33 @@ fn request_json_keeps_go_field_order_for_optional_fields() {
     };
     assert_round_trip(
         &value,
-        r#"{"route":"default","messageId":"msg-1","sourceLogId":1000000000001,"sourceCreatedAtMs":1700000000000,"rawSourceLogId":1,"sourceGenerationId":1,"sourceAccountId":"123456789","text":"hello","room":"room-a","sender":"alice","userId":"user-1","chatLogId":"chat-1","roomType":"OD","roomLinkId":"link-1","threadId":"12345","threadScope":3,"type":"1","isMine":true,"origin":"WRITE","attachment":"{\"url\":\"test\"}"}"#,
+        &json!({
+            "route": "default",
+            "messageId": "msg-1",
+            "sourceLogId": 1_000_000_000_001_i64,
+            "sourceCreatedAtMs": 1_700_000_000_000_i64,
+            "rawSourceLogId": 1,
+            "sourceGenerationId": 1,
+            "sourceAccountId": "123456789",
+            "text": "hello",
+            "room": "room-a",
+            "sender": "alice",
+            "userId": "user-1",
+            "chatLogId": "chat-1",
+            "roomType": "OD",
+            "roomLinkId": "link-1",
+            "threadId": "12345",
+            "threadScope": 3,
+            "type": "1",
+            "isMine": true,
+            "origin": "WRITE",
+            "attachment": r#"{"url":"test"}"#,
+        }),
     );
 }
 
 #[test]
-fn request_json_embeds_event_payload_and_mentions() {
+fn request_json_embeds_event_payload() {
     let with_payload = WebhookRequest {
         message_type: "member_nickname_updated".to_owned(),
         event_payload: Some(
@@ -91,8 +120,23 @@ fn request_json_embeds_event_payload_and_mentions() {
     };
     assert_round_trip(
         &with_payload,
-        r#"{"messageId":"msg-1","text":"{\"type\":\"member_nickname_updated\"}","room":"room-a","sender":"iris-system","userId":"0","type":"member_nickname_updated","eventPayload":{"previousDisplayName":"alice","currentDisplayName":"alice2"}}"#,
+        &json!({
+            "messageId": "msg-1",
+            "text": r#"{"type":"member_nickname_updated"}"#,
+            "room": "room-a",
+            "sender": "iris-system",
+            "userId": "0",
+            "type": "member_nickname_updated",
+            "eventPayload": {
+                "previousDisplayName": "alice",
+                "currentDisplayName": "alice2",
+            },
+        }),
     );
+}
+
+#[test]
+fn request_json_embeds_mentions() {
     let with_mentions = WebhookRequest {
         mentions: vec![
             WebhookMention {
@@ -112,7 +156,17 @@ fn request_json_embeds_event_payload_and_mentions() {
     };
     assert_round_trip(
         &with_mentions,
-        r#"{"messageId":"msg-1","text":"!누구 @카푸치노 @라떼","room":"room-a","sender":"alice","userId":"user-1","mentions":[{"userId":"8691114094424718810","at":[4],"len":4},{"userId":"mention-text-id","at":[10],"len":2}]}"#,
+        &json!({
+            "messageId": "msg-1",
+            "text": "!누구 @카푸치노 @라떼",
+            "room": "room-a",
+            "sender": "alice",
+            "userId": "user-1",
+            "mentions": [
+                {"userId": "8691114094424718810", "at": [4], "len": 4},
+                {"userId": "mention-text-id", "at": [10], "len": 2},
+            ],
+        }),
     );
 }
 

@@ -50,14 +50,14 @@ pub enum ErrorKind {
     Http(Box<HttpError>),
     #[error("{0}")]
     Transport(Box<TransportError>),
-    #[error("{}", format_optional_cause("iris: request not sent", message, cause.as_deref()))]
+    #[error("{}", format_wrapped("iris: request not sent", message, cause.as_deref()))]
     NotSent {
         message: String,
         cause: Option<Box<Error>>,
     },
-    #[error("{}", format_optional_cause("iris: client is closed", "", cause.as_deref()))]
+    #[error("{}", format_wrapped("iris: client is closed", "", cause.as_deref()))]
     Closed { cause: Option<Box<Error>> },
-    #[error("{}", format_egress_denied(*not_sent, cause.as_deref()))]
+    #[error("{}", format_wrapped("iris: H3 egress denied", "", cause.as_deref()))]
     H3EgressDenied {
         not_sent: bool,
         cause: Option<Box<Error>>,
@@ -101,26 +101,13 @@ pub enum ErrorKind {
     Foreign(Arc<dyn std::error::Error + Send + Sync>),
 }
 
-fn format_optional_cause(prefix: &str, message: &str, cause: Option<&Error>) -> String {
-    let mut text = String::from(prefix);
-    if !message.is_empty() {
-        text.push_str(": ");
-        text.push_str(message);
+fn format_wrapped(fallback: &str, message: &str, cause: Option<&Error>) -> String {
+    match (message.is_empty(), cause) {
+        (true, None) => fallback.to_owned(),
+        (false, None) => format!("{fallback}: {message}"),
+        (true, Some(cause)) => cause.to_string(),
+        (false, Some(cause)) => format!("{message}: {cause}"),
     }
-    if let Some(cause) = cause {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-    }
-    text
-}
-
-fn format_egress_denied(not_sent: bool, cause: Option<&Error>) -> String {
-    let prefix = if not_sent {
-        "iris: request not sent: iris: H3 egress denied"
-    } else {
-        "iris: H3 egress denied"
-    };
-    format_optional_cause(prefix, "", cause)
 }
 
 fn format_too_large(limit: Option<usize>) -> String {

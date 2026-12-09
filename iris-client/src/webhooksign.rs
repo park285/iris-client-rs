@@ -53,34 +53,27 @@ fn signing_message_id(headers: &HeaderMap) -> Result<String, Error> {
 
 fn signing_authority<B>(request: &Request<B>) -> Result<&str, Error> {
     let url_authority = request.uri().authority().map_or("", Authority::as_str);
-    hmac::validate_authority(url_authority).map_err(|error| {
-        Error::message(format!(
-            "canonical request: webhooksign: canonicalize URL authority: {error}"
-        ))
-    })?;
+    hmac::validate_authority(url_authority)
+        .map_err(|error| error.context("webhooksign: URL authority"))?;
     let mut hosts = request.headers().get_all(header::HOST).iter();
     let (host, None) = (hosts.next(), hosts.next()) else {
         return Err(Error::message(
-            "canonical request: webhooksign: request carries more than one Host header",
+            "webhooksign: request carries more than one Host header",
         ));
     };
     let Some(value) = host else {
         return Ok(url_authority);
     };
-    let host = header_text(value).ok_or_else(|| {
-        Error::message("canonical request: webhooksign: request Host is not valid text")
-    })?;
+    let host = header_text(value)
+        .ok_or_else(|| Error::message("webhooksign: request Host is not valid text"))?;
     if host.is_empty() {
         return Ok(url_authority);
     }
-    hmac::validate_authority(host).map_err(|error| {
-        Error::message(format!(
-            "canonical request: webhooksign: canonicalize request Host authority: {error}"
-        ))
-    })?;
+    hmac::validate_authority(host)
+        .map_err(|error| error.context("webhooksign: request Host authority"))?;
     if !hmac::same_authority(url_authority, host) {
         return Err(Error::message(
-            "canonical request: webhooksign: request Host authority does not match URL authority",
+            "webhooksign: request Host authority does not match URL authority",
         ));
     }
     Ok(url_authority)
@@ -132,11 +125,7 @@ pub(crate) fn sign_with<B: AsRef<[u8]>>(
         body_sha256: &body_sha256,
     }
     .sign(&Signer::new(secret))
-    .map_err(|error| {
-        Error::message(format!(
-            "canonical request: webhooksign: canonicalize URL authority: {error}"
-        ))
-    })?;
+    .map_err(|error| Error::caused("webhooksign: URL authority", error))?;
     let values = [
         (IRIS_SIGNATURE_VERSION, header_value(SIGNATURE_VERSION_V3)?),
         (IRIS_TIMESTAMP, header_value(timestamp)?),

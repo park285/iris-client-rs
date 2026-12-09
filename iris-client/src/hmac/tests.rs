@@ -5,7 +5,9 @@ use serde::Deserialize;
 use super::{
     AuthorityError, EMPTY_BODY_SHA256_HEX, Signer, TargetError, Transcript, WebhookTranscript,
     canonical_request_target, canonical_target, normalize_message_id, same_authority, sha256_hex,
+    validate_authority,
 };
+use crate::error::ErrorKind;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,15 +233,16 @@ fn webhook_canonical_rejects_invalid_authority() {
 }
 
 #[test]
-fn authority_errors_keep_go_wording() {
-    assert_eq!(
-        AuthorityError::SurroundingWhitespace.to_string(),
-        "canonical authority: iris: webhook authority is empty or carries surrounding whitespace"
-    );
-    assert_eq!(
-        AuthorityError::UnmatchedBrackets.to_string(),
-        "canonical authority: split authority: iris: webhook authority has unmatched brackets"
-    );
+fn validate_authority_rejects_invalid_inputs_as_invalid_input() {
+    assert!(validate_authority("webhook.example:8443").is_ok());
+    assert!(validate_authority("[2001:db8::1]:443").is_ok());
+    for invalid in ["", " webhook.example", "host]", "webhook.example:0"] {
+        let error = validate_authority(invalid).expect_err("invalid authority");
+        assert!(
+            matches!(error.kind(), ErrorKind::InvalidInput(_)),
+            "{invalid:?}: {error}"
+        );
+    }
 }
 
 #[test]
