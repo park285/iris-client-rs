@@ -1,5 +1,5 @@
 use super::support::{ACCEPTED, EPOCH, Reply, replying, serve_protected};
-use crate::client::PATH_REPLY;
+use crate::client::{PATH_REPLY, PATH_ROOMS};
 use crate::types::TextOptions;
 
 #[tokio::test]
@@ -36,4 +36,13 @@ async fn aborted_connection_is_a_transport_error() {
     assert!(error.is_transport(), "{error}");
     assert!(!error.is_retryable(), "{error}");
     assert_eq!(server.attempts(), 1);
+}
+
+#[tokio::test]
+async fn aborted_get_reports_the_redacted_request_url() {
+    let server = serve_protected(|_| async { Reply::Abort }).await;
+    let error = server.client().get_rooms().await.expect_err("aborted");
+    let transport = error.transport_error().expect("transport error");
+    assert_eq!(transport.op(), "get");
+    assert_eq!(transport.url(), format!("{}{PATH_ROOMS}", server.url()));
 }

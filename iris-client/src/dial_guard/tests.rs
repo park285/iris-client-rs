@@ -239,10 +239,15 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &span::Id) {}
 }
 
+fn capture_events() -> (Records, tracing::subscriber::DefaultGuard) {
+    let records = Records::default();
+    let guard = tracing::subscriber::set_default(Capture(Arc::clone(&records)));
+    (records, guard)
+}
+
 #[tokio::test(start_paused = true)]
 async fn refresh_failure_keeps_the_stale_allowset_and_warns() {
-    let records = Records::default();
-    let _subscriber = tracing::subscriber::set_default(Capture(Arc::clone(&records)));
+    let (records, _subscriber) = capture_events();
     let script = Script::new([
         Answer::Ips(vec![ip(40)]),
         Answer::Fail("temporary DNS failure"),
@@ -368,6 +373,7 @@ async fn initial_resolve_failure_is_reported() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_refresh_is_retried_after_a_short_delay() {
+    let (_records, _subscriber) = capture_events();
     let script = Script::new([
         Answer::Ips(vec![ip(42)]),
         Answer::Fail("temporary DNS failure"),
@@ -393,6 +399,7 @@ async fn a_failed_refresh_is_retried_after_a_short_delay() {
 
 #[tokio::test(start_paused = true)]
 async fn max_stale_bounds_how_long_stale_allowset_can_be_served() {
+    let (_records, _subscriber) = capture_events();
     let script = Script::new([
         Answer::Ips(vec![ip(50)]),
         Answer::Fail("dns down 1"),
