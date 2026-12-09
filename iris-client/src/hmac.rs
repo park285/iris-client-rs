@@ -160,22 +160,18 @@ pub enum AuthorityError {
 
 impl fmt::Display for AuthorityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (split, message) = match self {
-            Self::SurroundingWhitespace => (false, "is empty or carries surrounding whitespace"),
-            Self::InvalidBracketedHost => (true, "has an invalid bracketed host"),
-            Self::InvalidBracketedSuffix => (true, "has an invalid bracketed host suffix"),
-            Self::UnmatchedBrackets => (true, "has unmatched brackets"),
-            Self::UnbracketedIpv6 => (true, "IPv6 host must be bracketed"),
-            Self::EmptyHostOrPort => (true, "has an empty host or port"),
-            Self::InvalidIpv6Host => (false, "has an invalid IPv6 host"),
-            Self::InvalidHost => (false, "host must be an ASCII hostname or IP literal"),
-            Self::InvalidPort => (false, "has an invalid port"),
+        let message = match self {
+            Self::SurroundingWhitespace => "is empty or carries surrounding whitespace",
+            Self::InvalidBracketedHost => "has an invalid bracketed host",
+            Self::InvalidBracketedSuffix => "has an invalid bracketed host suffix",
+            Self::UnmatchedBrackets => "has unmatched brackets",
+            Self::UnbracketedIpv6 => "IPv6 host must be bracketed",
+            Self::EmptyHostOrPort => "has an empty host or port",
+            Self::InvalidIpv6Host => "has an invalid IPv6 host",
+            Self::InvalidHost => "host must be an ASCII hostname or IP literal",
+            Self::InvalidPort => "has an invalid port",
         };
-        let split = if split { "split authority: " } else { "" };
-        write!(
-            f,
-            "canonical authority: {split}iris: webhook authority {message}"
-        )
+        write!(f, "iris: webhook authority {message}")
     }
 }
 
