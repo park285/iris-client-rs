@@ -6,11 +6,12 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use bytes::Bytes;
 use http::request::Parts;
 use http::{Method, Request, StatusCode, header};
 use http_body::Body;
-use httputil::{ReadError, constant_time_eq};
+use httputil::ReadError;
 use serde::Serialize;
 
 use super::content_type;
@@ -204,13 +205,13 @@ impl<A, N> fmt::Debug for Handler<A, N> {
     }
 }
 
-struct SignedHeaders {
-    timestamp: String,
-    nonce: String,
-    signature: String,
-    body_sha256: String,
+struct SignedHeaders<'a> {
+    timestamp: &'a str,
+    nonce: &'a str,
+    signature: &'a str,
+    body_sha256: &'a str,
     target: String,
-    message_id: String,
+    message_id: &'a str,
 }
 
 enum NonceOutcome {
@@ -321,11 +322,11 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         self.admission_status(admission)
     }
 
-    async fn accept_transport<B>(
+    async fn accept_transport<'p, B>(
         &self,
-        parts: &Parts,
+        parts: &'p Parts,
         body: B,
-    ) -> Result<(Bytes, String, Slot<'_>), StatusCode>
+    ) -> Result<(Bytes, &'p str, Slot<'_>), StatusCode>
     where
         B: Body,
         B::Error: Into<BoxError>,
@@ -336,11 +337,11 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         self.authorize(parts, body).await
     }
 
-    async fn authorize<B>(
+    async fn authorize<'p, B>(
         &self,
-        parts: &Parts,
+        parts: &'p Parts,
         body: B,
-    ) -> Result<(Bytes, String, Slot<'_>), StatusCode>
+    ) -> Result<(Bytes, &'p str, Slot<'_>), StatusCode>
     where
         B: Body,
         B::Error: Into<BoxError>,
@@ -372,32 +373,29 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         false
     }
 
-    fn authorize_headers(&self, parts: &Parts) -> Option<SignedHeaders> {
+    fn authorize_headers<'p>(&self, parts: &'p Parts) -> Option<SignedHeaders<'p>> {
         if !has_signature_headers(&parts.headers) || !self.count_version(&parts.headers) {
             return None;
         }
         let headers = &parts.headers;
         let signed = SignedHeaders {
-            timestamp: unique_value(headers, &IRIS_TIMESTAMP).to_owned(),
-            nonce: unique_value(headers, &IRIS_NONCE).to_owned(),
-            signature: unique_value(headers, &IRIS_SIGNATURE).to_owned(),
-            body_sha256: unique_value(headers, &IRIS_BODY_SHA256).to_owned(),
+            timestamp: unique_value(headers, &IRIS_TIMESTAMP),
+            nonce: unique_value(headers, &IRIS_NONCE),
+            signature: unique_value(headers, &IRIS_SIGNATURE),
+            body_sha256: unique_value(headers, &IRIS_BODY_SHA256),
             target: canonical_target(request_target(&parts.uri)).ok()?,
-            message_id: message_id_header(headers)?.to_owned(),
+            message_id: message_id_header(headers)?,
         };
         let complete = [
-            &signed.timestamp,
-            &signed.nonce,
-            &signed.signature,
-            &signed.body_sha256,
+            signed.timestamp,
+            signed.nonce,
+            signed.signature,
+            signed.body_sha256,
         ]
         .into_iter()
         .all(|value| !value.is_empty());
-        let fresh = timestamp_within_replay_window(
-            &signed.timestamp,
-            self.replay_window,
-            SystemTime::now(),
-        );
+        let fresh =
+            timestamp_within_replay_window(signed.timestamp, self.replay_window, SystemTime::now());
         (complete && fresh).then_some(signed)
     }
 
@@ -417,11 +415,11 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
     async fn authorize_body(
         &self,
         parts: &Parts,
-        signed: &SignedHeaders,
+        signed: &SignedHeaders<'_>,
         body: &[u8],
     ) -> Outcome<'_> {
         let body_sha256 = sha256_hex(body);
-        if !constant_time_eq(&signed.body_sha256, &body_sha256) {
+        if verify_slices_are_equal(signed.body_sha256.as_bytes(), body_sha256.as_bytes()).is_err() {
             return Outcome::Reject;
         }
         let Some(authority) = request_authority(&parts.uri, &parts.headers) else {
@@ -431,15 +429,15 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             authority,
             method: parts.method.as_str(),
             target: &signed.target,
-            timestamp: &signed.timestamp,
-            nonce: &signed.nonce,
-            message_id: &signed.message_id,
+            timestamp: signed.timestamp,
+            nonce: signed.nonce,
+            message_id: signed.message_id,
             body_sha256: &body_sha256,
         };
         let Ok(expected) = transcript.sign(&self.signer) else {
             return Outcome::Reject;
         };
-        if !constant_time_eq(&signed.signature, &expected) {
+        if verify_slices_are_equal(signed.signature.as_bytes(), expected.as_bytes()).is_err() {
             return Outcome::Reject;
         }
         self.diagnostics
@@ -458,14 +456,17 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         }
     }
 
-    async fn check_nonce(&self, method: &str, signed: &SignedHeaders) -> NonceOutcome {
-        let key = [
-            method.to_ascii_uppercase().as_str(),
-            &signed.target,
-            &signed.timestamp,
-            &signed.nonce,
-        ]
-        .join("\n");
+    async fn check_nonce(&self, method: &str, signed: &SignedHeaders<'_>) -> NonceOutcome {
+        let parts = [signed.target.as_str(), signed.timestamp, signed.nonce];
+        let mut key = String::with_capacity(
+            method.len() + parts.iter().map(|part| part.len() + 1).sum::<usize>(),
+        );
+        key.push_str(method);
+        key.make_ascii_uppercase();
+        for part in parts {
+            key.push('\n');
+            key.push_str(part);
+        }
         let check = self.nonce_store.is_duplicate(&key, self.replay_window * 2);
         let error = match tokio::time::timeout(self.nonce_timeout, check).await {
             Ok(Ok(false)) => return NonceOutcome::Accept,

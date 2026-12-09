@@ -49,7 +49,7 @@ pub struct Call<'a> {
     pub prepared: &'a Prepared,
     pub op: &'a str,
     pub path: &'a str,
-    pub url: &'a str,
+    pub base: Option<&'a str>,
     pub idempotent: bool,
 }
 
@@ -202,9 +202,12 @@ impl Inner {
         deadline: Instant,
     ) -> Result<Incoming, Error> {
         let failure = |cause| {
+            let url = call
+                .base
+                .map(|base| redacted_url(&format!("{base}{}", call.path)));
             Error::transport(TransportError::new(
                 call.op,
-                call.url,
+                url.as_deref().unwrap_or(call.path),
                 call.idempotent,
                 Some(cause),
             ))
@@ -291,12 +294,11 @@ impl Inner {
             .sign(&prepared, deadline)
             .await
             .map_err(|error| error.context(format!("get {}", redacted_url(path))))?;
-        let url = redacted_url(&format!("{}{path}", self.base.as_str()));
         let call = Call {
             prepared: &prepared,
             op: "get",
             path,
-            url: &url,
+            base: Some(self.base.as_str()),
             idempotent: true,
         };
         let mut attempt = Attempt {
@@ -321,7 +323,7 @@ impl Inner {
             prepared,
             op: "post",
             path: &prepared.path,
-            url: &prepared.path,
+            base: None,
             idempotent: has_key,
         };
         let mut attempt = Attempt {
@@ -346,7 +348,7 @@ impl Inner {
             prepared,
             op: "post",
             path,
-            url: path,
+            base: None,
             idempotent: true,
         };
         let mut attempt = Attempt {

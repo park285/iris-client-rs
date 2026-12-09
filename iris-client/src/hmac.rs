@@ -31,6 +31,8 @@ pub const IRIS_SIGNATURE_VERSION: HeaderName = HeaderName::from_static("x-iris-s
 
 pub const MAX_MESSAGE_ID_BYTES: usize = 256;
 
+const WEBHOOK_TRANSCRIPT_FRAMING_BYTES: usize = 48;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TargetError {
@@ -62,17 +64,16 @@ pub struct Transcript<'a> {
 
 impl Transcript<'_> {
     pub fn sign(&self, signer: &Signer) -> String {
-        let mut context = hmac::Context::with_key(&signer.key);
-        write_ascii_upper(&mut context, self.method);
-        context.update(b"\n");
-        context.update(self.target.as_bytes());
-        context.update(b"\n");
-        context.update(self.timestamp.as_bytes());
-        context.update(b"\n");
-        context.update(self.nonce.as_bytes());
-        context.update(b"\n");
-        context.update(self.body_sha256.as_bytes());
-        hex(context.sign().as_ref())
+        let fields = [self.target, self.timestamp, self.nonce, self.body_sha256];
+        let mut message = Vec::with_capacity(
+            self.method.len() + fields.iter().map(|field| field.len() + 1).sum::<usize>(),
+        );
+        write_ascii_upper(&mut message, self.method);
+        for field in fields {
+            message.push(b'\n');
+            message.extend_from_slice(field.as_bytes());
+        }
+        hex(hmac::sign(&signer.key, &message).as_ref())
     }
 
     #[cfg(test)]
@@ -102,23 +103,26 @@ pub struct WebhookTranscript<'a> {
 impl WebhookTranscript<'_> {
     pub fn sign(&self, signer: &Signer) -> Result<String, AuthorityError> {
         let parsed = parse_authority(self.authority)?;
-        let mut context = hmac::Context::with_key(&signer.key);
-        context.update(SIGNATURE_VERSION_V3.as_bytes());
-        context.update(b"\n");
-        write_parsed_authority(&mut context, &parsed);
-        context.update(b"\n");
-        write_ascii_upper(&mut context, self.method);
-        context.update(b"\n");
-        context.update(self.target.as_bytes());
-        context.update(b"\n");
-        context.update(self.timestamp.as_bytes());
-        context.update(b"\n");
-        context.update(self.nonce.as_bytes());
-        context.update(b"\n");
-        context.update(self.message_id.as_bytes());
-        context.update(b"\n");
-        write_ascii_lower(&mut context, self.body_sha256);
-        Ok(hex(context.sign().as_ref()))
+        let fields = [self.target, self.timestamp, self.nonce, self.message_id];
+        let mut message = Vec::with_capacity(
+            WEBHOOK_TRANSCRIPT_FRAMING_BYTES
+                + self.authority.len()
+                + self.method.len()
+                + fields.iter().map(|field| field.len() + 1).sum::<usize>()
+                + self.body_sha256.len(),
+        );
+        message.extend_from_slice(SIGNATURE_VERSION_V3.as_bytes());
+        message.push(b'\n');
+        write_parsed_authority(&mut message, &parsed);
+        message.push(b'\n');
+        write_ascii_upper(&mut message, self.method);
+        for field in fields {
+            message.push(b'\n');
+            message.extend_from_slice(field.as_bytes());
+        }
+        message.push(b'\n');
+        write_ascii_lower(&mut message, self.body_sha256);
+        Ok(hex(hmac::sign(&signer.key, &message).as_ref()))
     }
 
     #[cfg(test)]
@@ -454,9 +458,9 @@ trait ByteSink {
     fn write_bytes(&mut self, bytes: &[u8]);
 }
 
-impl ByteSink for hmac::Context {
+impl ByteSink for Vec<u8> {
     fn write_bytes(&mut self, bytes: &[u8]) {
-        self.update(bytes);
+        self.extend_from_slice(bytes);
     }
 }
 
