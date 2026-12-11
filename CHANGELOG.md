@@ -2,6 +2,9 @@
 
 ## 미출시
 
+## v0.3.2 - 2026-12-11
+
+- **의존성 갱신:** `iris-shared-h3` 하한을 0.3.1로 올려, h3 0.0.8의 잘린 DATA 프레임 패닉(hyperium/h3#386)이 있는 0.3.0으로 해석되지 않게 했습니다. 시험용 `h3`·`h3-quinn`을 0.0.9·0.0.12로, `iris-shared-httputil` 하한을 0.2.1로 올리고 호환 범위 의존성(`hyper` 1.13.1, `hyper-util` 0.1.22, `rcgen` 0.14.12 등)을 갱신했습니다. 공개 API는 그대로입니다. Fallback delta: none.
 - **Go 퇴역 잔재 정리:** 메타에서 동기화하는 ast-grep 규칙 `.ast-grep/rules/no-comments.yml`에서 Go 블록(`no-comments-go`)을 지웠습니다. Fallback delta: none.
 - **전환 뒤 남은 검사·Go 문구 정리:** `scripts/ci/cargo-clippy-gate.py`의 파일 800줄 한도를 지웠습니다. `hmac`·`webhooksign`·`client/exchange`·`error`의 Go `fmt.Errorf`식 중복 오류 접두를 한 번만 붙이도록 줄였습니다. 오류 문구와 JSON 필드 순서를 문자열로 고정하던 시험은 `ErrorKind`와 구조화 메서드(`is_transport`, `is_not_sent`, `is_deadline_exceeded`, `is_retryable`), `serde_json::Value` 비교로 바꿨습니다. 소비자(hololive-bot, chat-bot-rs, iris-console)는 오류 문자열이 아니라 구조화 메서드만 씁니다. 와이어 JSON, HMAC v3·웹훅 서명 계약은 그대로이고 오류의 `Display` 문구만 짧아졌습니다. Fallback delta: none.
 
@@ -17,12 +20,3 @@
 
 - `iris-shared-h3` `0.3.0`으로 올려 `DialGuard` 가드 통합 및 스트림 개방 뒤 본문 포함 `POST` 재시도 차단, `load_trust_anchors` CA 검증(`CA:TRUE` + `keyCertSign`)을 반영함(공개 `iris-shared-h3` 재노출 타입 MINOR 범프).
 - HTTP/3 응답 헤더 상한·트레일러·리다이렉트 거부 마스킹·`webhook` body 타임아웃·nonce 검사 테스트 결정성을 보강하고 검증 자산(`verify-tools.sh`)을 동기화함. Fallback delta: none.
-
-## v0.2.0 - 2026-12-07
-
-- Go 내부 동작 동등성 심(shim)과 오라클을 폐기하고 Rust 네이티브 `v0.2.0` SDK로 전환함(공개 API·계약 변경).
-- `error`: `Box<Node>`/`Sentinel` 힙 트리를 `thiserror` 기반 대수적 `#[non_exhaustive] ErrorKind`로 교체하고 `Error::Display` 원인 체인 출력·`chain_text` 공개·`HttpError`/`TransportError` 생성 시점 URL/본문 마스킹 및 getter 캡슐화를 적용함.
-- `types`·`reply`·`media`·`multipart`: `SendOptions`를 `ReplyPayload`·`ReplyMeta`·메서드별 옵션(`TextOptions`·`ImageOptions`·`FileOptions`)으로 분리하고 `ReplyState`·`MediaKind`·`MediaChunkRequestBuilder`·`#[non_exhaustive]`·`ReplyAcceptedResponse` 필수 필드 검증·`ReplyMention` 범위 검증·`ReplyFile` 생성 시 MIME 검증·`send_with_reissue` 0세대 `base.trim()` 통일을 적용함.
-- `endpoint`·`mime`·`redact`·`hmac`·`json`: 300줄 `GoUrl` 3중 파싱을 `http::Uri` 단일 패스로 대체(`%` host 거부), 3벌 MIME 파서를 RFC 9110 `tchar` `mime` 모듈로 통합, `redact_cow` 무할당 단일 패스(다중 줄 폴딩·`Bearer\t`·`signature=`·`X-Iris-Signature:` 차단), `hmac` 포트 `0` 거부 통일·스트리밍 서명, `jsonv` 0.2 단일 패스 디코딩으로 전환함.
-- `dial_guard`·`transport`·`client`·`webhook`: `Duration::ZERO` 거부, `BaseUrlDialGuard` `max_stale` 상한, `h3` `Kind::Resolve` 일관 `NotSent` 분류, `http1` 호출 `deadline` 연동, `decode_typed` 16 MiB 청크 분할 독립 판정·`UnexpectedResponseBytes` 우선 검사·`size_hint` 선할당, `send` 이미지 시그니처(PNG/GIF/MP4 `ftyp` 브랜드) 정밀 판별, `webhook/handler` Shutdown TOCTOU·`biased;` 커밋 유실·`415` 전 Nonce 소진·`get_all()` 진단 우회·HTTP/1.1 Host 불일치·`EventPayload(Arc<RawJson>)` O(1) 클론을 수정함.
-- 내부 `shared-rs` 의존성(`iris-shared-httputil`, `iris-shared-h3`, `iris-shared-jsonv`)을 `0.2.0`으로 갱신함. Fallback delta: none.
