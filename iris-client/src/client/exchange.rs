@@ -150,6 +150,7 @@ fn header(value: &str) -> Result<HeaderValue, Error> {
 
 impl Inner {
     pub(crate) fn check_probe_route(&self, method: &Method, path: &str) -> Result<(), Error> {
+        self.check_open()?;
         let probe = *method == Method::GET && (path == PATH_HEALTH || path == PATH_READY);
         if !self.http1_probe_only || probe {
             return Ok(());
@@ -201,6 +202,7 @@ impl Inner {
         call: &Call<'_>,
         deadline: Instant,
     ) -> Result<Incoming, Error> {
+        self.check_open()?;
         let failure = |cause| {
             let url = call
                 .base
@@ -282,6 +284,7 @@ impl Inner {
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        self.check_open()?;
         let deadline = Instant::now() + self.timeout;
         let prepared = Prepared {
             method: Method::GET,

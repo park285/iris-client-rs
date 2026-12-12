@@ -2,6 +2,10 @@
 
 ## 미출시
 
+## v0.3.3 - 2026-12-12
+
+- 클라이언트를 닫으면 다른 복제본에서도 새 전송을 차단합니다. 이미 시작한 요청의 완료를 기다리는 동작은 추가하지 않았습니다.
+- 미디어 조각 범위를 검증합니다. 인증 세대 갱신, 종료 경합과 답장 식별자 재발급을 검증하는 모델과 증명을 추가했습니다.
 - **rustls 0.23.49:** `rustls`를 0.23.49로 올리고 `Cargo.toml` 하한도 같은 판으로 맞췄습니다. 0.23.45부터 TLS 1.3 서버가 HelloRetryRequest 뒤 `pre_shared_key`가 빠진 두 번째 ClientHello를 거부하던 회귀(rustls/rustls#3520)가 이 판에서 고쳐졌습니다. 이 판부터 TLS 1.3 클라이언트는 키 공유를 `X25519MLKEM768`과 `SECP384R1`로 보내고(이전 `X25519MLKEM768`·`X25519`), 서버는 클라이언트가 지원하는 그룹 가운데 가장 안전한 것을 고릅니다. 공개 API는 그대로입니다. Fallback delta: none.
 
 ## v0.3.2 - 2026-12-11
@@ -17,8 +21,3 @@
 - **웹훅 서명 헤더 복사 제거:** `webhook` 핸들러가 서명 헤더 5개(시각·nonce·서명·본문 해시·메시지 ID)를 요청마다 `String`으로 복사하지 않고 요청 헤더를 빌려 쓰며, nonce 중복 확인 키를 할당 한 번으로 만듭니다(요청 1건당 할당 6개 감소, 재지 않음). nonce 키 문자열과 판정은 같습니다. Fallback delta: none.
 - **`dial_guard` 시험의 간헐 실패 수정:** DNS 갱신 실패 경고를 내는 시험이 셋인데 그중 하나만 tracing 구독자를 설치해, 병렬 실행 때 경고 callsite가 구독자 없는 스레드에서 먼저 등록되면 `Interest::never`로 굳어 경고 수집 시험이 실패했습니다(변경 전 코드에서 8스레드 200회 중 114회 실패). 경고를 내는 시험마다 수집 구독자를 설치해 300회 연속 통과했습니다. Fallback delta: none.
 - **Go lint 규칙 제거:** Go 퇴역에 따라 메타에서 동기화하던 ast-grep 규칙 `.ast-grep/rules/no-real-sleep-in-go-tests.yml`을 지웠습니다. Fallback delta: none.
-
-## v0.3.0 - 2026-12-07
-
-- `iris-shared-h3` `0.3.0`으로 올려 `DialGuard` 가드 통합 및 스트림 개방 뒤 본문 포함 `POST` 재시도 차단, `load_trust_anchors` CA 검증(`CA:TRUE` + `keyCertSign`)을 반영함(공개 `iris-shared-h3` 재노출 타입 MINOR 범프).
-- HTTP/3 응답 헤더 상한·트레일러·리다이렉트 거부 마스킹·`webhook` body 타임아웃·nonce 검사 테스트 결정성을 보강하고 검증 자산(`verify-tools.sh`)을 동기화함. Fallback delta: none.

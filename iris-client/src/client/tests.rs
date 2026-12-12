@@ -1,6 +1,7 @@
 mod peer;
 mod support;
 
+mod closed;
 mod epoch;
 mod h3;
 mod limits;

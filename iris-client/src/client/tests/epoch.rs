@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::Method;
 use http::header::{CONTENT_TYPE, LOCATION};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 use tokio::task::JoinSet;
 
+use super::peer::serve_h3;
 use super::support::{
-    Answer, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, TurnAnswer, serve,
-    success_for,
+    ACCEPTED, Answer, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, TurnAnswer,
+    serve, success_for,
 };
-use crate::client::Client;
+use crate::client::exchange::{self, Attempt};
+use crate::client::{Client, PATH_REPLY, json_prepared};
 use crate::error::{Error, HttpError};
 use crate::hmac::IRIS_NONCE;
 use crate::types::{
@@ -313,9 +315,10 @@ async fn refresh_requires_an_exact_mismatch_answer() {
 #[tokio::test]
 async fn repeated_restart_refreshes_once_and_forgets_the_epoch() {
     let server = answering(|_| Reply::json(401, EPOCH_MISMATCH)).await;
-    assert!(keyed_send(&server).await.is_err());
+    let client = server.client();
+    assert!(client.get_rooms().await.is_err());
     assert_eq!((server.attempts(), server.discoveries()), (2, 2));
-    assert!(server.client().get_rooms().await.is_err());
+    assert!(client.clone().get_rooms().await.is_err());
     assert!(server.requests()[4].is_discovery());
     assert_eq!(server.discoveries(), 4);
 }
@@ -528,4 +531,160 @@ async fn repeated_mismatch_keeps_retry_classification() {
     );
     assert_eq!(error.http_error().map(HttpError::status), Some(401));
     assert_eq!(error.http_error_code(), Some("AUTH_EPOCH_MISMATCH"));
+}
+
+async fn delayed_mismatch(turn: Turn, entered: Arc<Notify>, release: Arc<Notify>) -> Reply {
+    if turn.request.is_discovery() {
+        return Reply::epoch(if turn.discovery == 1 {
+            EPOCH
+        } else {
+            NEXT_EPOCH
+        });
+    }
+    if turn.request.epoch() != Some(EPOCH) {
+        return success_for(&turn.request);
+    }
+    if turn.attempt == 1 {
+        entered.notify_one();
+        release.notified().await;
+    }
+    Reply::json(401, EPOCH_MISMATCH)
+}
+
+#[tokio::test]
+async fn late_epoch_error_cannot_evict_the_refreshed_value() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let slow = Arc::clone(&entered);
+    let resume = Arc::clone(&release);
+    let server =
+        serve(move |turn| delayed_mismatch(turn, Arc::clone(&slow), Arc::clone(&resume))).await;
+    let client = server.client();
+    let first = client.clone();
+    let late = tokio::spawn(async move { first.get_rooms().await });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("first request reached peer");
+    client.get_rooms().await.expect("refresh and store");
+    release.notify_one();
+    late.await.expect("join").expect("use new epoch");
+    assert_eq!((server.discoveries(), server.attempts()), (2, 4));
+}
+
+#[tokio::test]
+async fn close_after_signing_refuses_dispatch_on_a_clone() {
+    let server = discovering(|| Reply::epoch(EPOCH)).await;
+    let client = server.client();
+    let prepared = json_prepared(PATH_REPLY, &"outgoing").expect("prepare");
+    let mut attempt = Attempt {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+        refreshed: false,
+    };
+    let outgoing = client
+        .inner
+        .sign(&prepared, attempt.deadline)
+        .await
+        .expect("sign");
+    let call = exchange::Call {
+        prepared: &prepared,
+        op: "post",
+        path: PATH_REPLY,
+        base: None,
+        idempotent: false,
+    };
+    client.clone().close().await;
+    let Err(error) = client.inner.execute(outgoing, &call, &mut attempt).await else {
+        panic!("closed client dispatched signed request");
+    };
+    assert!(error.is_closed() && error.is_not_sent() && !error.is_retryable());
+    assert_eq!((server.discoveries(), server.attempts()), (1, 0));
+}
+
+#[tokio::test]
+async fn unrelated_refusal_preserves_the_cached_epoch() {
+    for answer in NOT_A_MISMATCH {
+        let server = answering(answer).await;
+        let client = server.client();
+        assert!(client.get_rooms().await.is_err());
+        assert!(client.get_rooms().await.is_err());
+        assert_eq!((server.discoveries(), server.attempts()), (1, 2));
+    }
+}
+
+async fn held_mismatch(turn: Turn, entered: Arc<Notify>, resume: Arc<Notify>) -> Reply {
+    if turn.request.is_discovery() {
+        return Reply::epoch(EPOCH);
+    }
+    entered.notify_one();
+    resume.notified().await;
+    Reply::json(401, EPOCH_MISMATCH)
+}
+
+#[tokio::test]
+async fn close_while_waiting_for_a_mismatch_prevents_rediscovery() {
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered = Arc::clone(&reached);
+    let resume = Arc::clone(&release);
+    let server =
+        serve(move |turn| held_mismatch(turn, Arc::clone(&entered), Arc::clone(&resume))).await;
+    let client = server.client();
+    let sender = client.clone();
+    let task = tokio::spawn(async move {
+        sender
+            .send_message("room-a", "hello", &keyed("epoch-id"))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("first dispatch");
+    client.close().await;
+    release.notify_one();
+    let error = task
+        .await
+        .expect("join")
+        .expect_err("closed before refresh");
+    assert!(error.is_closed() && error.is_not_sent() && !error.is_retryable());
+    assert_eq!((server.discoveries(), server.attempts()), (1, 1));
+}
+
+fn alternating_conflicts(turn: &Turn) -> Reply {
+    if turn.request.is_discovery() {
+        return Reply::epoch(&format!("{:032x}", turn.discovery));
+    }
+    match turn.attempt {
+        1 | 3 | 5 => Reply::json(401, EPOCH_MISMATCH),
+        2 | 4 => Reply::json(409, r#"{"code":"CLIENT_REQUEST_ID_FAILED"}"#),
+        6 => Reply::json(202, ACCEPTED),
+        _ => panic!("unexpected extra attempt"),
+    }
+}
+
+#[tokio::test]
+async fn h3_refresh_and_reissue_have_separate_budgets() {
+    let server = serve_h3(|turn| ready(alternating_conflicts(&turn)));
+    let client = server.client();
+    let sender = &client;
+    crate::send_with_reissue(
+        " epoch-id ",
+        crate::reissued_client_request_id,
+        Error::is_pre_handoff_client_request_id_conflict,
+        |id, _| async move { sender.send_message("room-a", "hello", &keyed(&id)).await },
+    )
+    .await
+    .expect("accepted after the last refresh");
+    assert_eq!((server.discoveries(), server.attempts()), (4, 6));
+    let requests = server.protected();
+    for (index, id) in ["epoch-id", "epoch-id:r1", "epoch-id:r2"]
+        .iter()
+        .enumerate()
+    {
+        let first = &requests[2 * index];
+        let second = &requests[2 * index + 1];
+        assert_eq!(first.body, second.body);
+        assert_eq!(first.json()["clientRequestId"], *id);
+        assert!(first.signed_under("", &format!("{:032x}", index + 1)));
+        assert!(second.signed_under("", &format!("{:032x}", index + 2)));
+    }
+    client.close().await;
 }

@@ -337,12 +337,12 @@ async fn connection_is_reused_until_close_and_refused_after() {
     assert_eq!(server.connections(), 1);
     client.close().await;
     let error = client.ping().await.expect_err("ping after close");
-    assert!(error.is_transport() && !error.is_not_sent(), "{error}");
+    assert!(error.is_closed() && !error.is_retryable(), "{error}");
     let reply = client
         .send_message("room-a", "hello", &TextOptions::default())
         .await
         .expect_err("reply after close");
-    assert!(reply.is_not_sent(), "{reply}");
+    assert!(reply.is_closed() && !reply.is_retryable(), "{reply}");
     assert_eq!(server.connections(), 1);
 }
 
@@ -366,7 +366,6 @@ async fn a_reply_after_close_is_closed_and_not_retryable() {
         .send_message("room-a", "hello", &options)
         .await
         .expect_err("reply after close");
-    assert!(error.is_transport() && !error.is_not_sent(), "{error}");
     assert!(error.is_closed() && !error.is_retryable(), "{error}");
 }
 

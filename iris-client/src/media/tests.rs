@@ -1,6 +1,7 @@
 use super::{normalize_request, validate_response};
 use crate::error::chain_text;
 use crate::types::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
+use base64ct::{Base64, Encoding};
 
 fn base_builder() -> MediaChunkRequestBuilder {
     MediaChunkRequest::builder()
@@ -73,6 +74,11 @@ static REQUEST_CASES: &[BuilderCase] = &[
     (|b| b.length(0), "length must be between"),
     (|b| b.length(524_289), "length must be between"),
     (|b| b.offset(i64::MAX), "offset plus length overflows int64"),
+    (|b| b.offset(30 * 1024 * 1024), "offset must be less than"),
+    (
+        |b| b.offset(30 * 1024 * 1024 + 1),
+        "offset must be less than",
+    ),
 ];
 
 static RESPONSE_CASES: &[ResponseCase] = &[
@@ -179,4 +185,55 @@ fn response_validation_rejects_semantic_drift() {
         assert!(message.contains(expected), "{message} lacks {expected}");
     }
     assert!(validate_response(&response(), &request()).is_ok());
+}
+
+#[test]
+fn final_chunks_accept_short_and_full_payloads_at_the_total_size_limit() {
+    let total_length = 30 * 1024 * 1024;
+    for length in [1, 2, 3, 100, 512 * 1024] {
+        let data = vec![0xa5; length];
+        let request = base_builder()
+            .offset(total_length - i64::try_from(length).expect("chunk length"))
+            .build()
+            .expect("final chunk request");
+        let response = MediaChunkResponse {
+            chunk_base64: Base64::encode_string(&data),
+            total_length,
+            ..response()
+        };
+        validate_response(&response, &request).expect("valid final chunk");
+        assert_eq!(
+            super::decode_chunk(&response.chunk_base64, request.length()).expect("chunk bytes"),
+            data
+        );
+    }
+}
+
+#[test]
+fn chunk_boundaries_reject_empty_oversized_and_inconsistent_final_payloads() {
+    let cases = [
+        (2, 2, 2, 0, true),
+        (1, 2, 2, 1, false),
+        (0, 2, 3, 3, true),
+        (1, 2, 2, 2, true),
+        (0, 2, 2, 2, false),
+        (0, 2, 3, 2, true),
+    ];
+    for (offset, requested, total_length, actual, eof) in cases {
+        let request = base_builder()
+            .offset(offset)
+            .length(requested)
+            .build()
+            .expect("valid request");
+        let response = MediaChunkResponse {
+            chunk_base64: Base64::encode_string(&vec![0xa5; actual]),
+            total_length,
+            eof,
+            ..response()
+        };
+        assert!(
+            validate_response(&response, &request).is_err(),
+            "offset={offset} requested={requested} total={total_length} actual={actual} eof={eof}"
+        );
+    }
 }

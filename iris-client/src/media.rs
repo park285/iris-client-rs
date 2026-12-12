@@ -102,6 +102,11 @@ fn check_range(media_index: i64, offset: i64, length: i64) -> Result<(), Error> 
             "offset plus length overflows int64: offset={offset} length={length}"
         )));
     }
+    if offset >= MEDIA_MAX_TOTAL_BYTES {
+        return Err(Error::invalid_input(format!(
+            "offset must be less than {MEDIA_MAX_TOTAL_BYTES}, got {offset}"
+        )));
+    }
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use super::{
     classify_reply_status, reissued_client_request_id, reply_status_room_not_joined,
     send_with_reissue,
 };
-use crate::error::{Error, chain_text};
+use crate::error::{Error, HttpError, chain_text};
 use crate::types::{ReplyState, ReplyStatusSnapshot};
 
 #[derive(serde::Deserialize)]
@@ -321,4 +321,130 @@ fn reissue_errors_do_not_duplicate_display_and_source() {
     };
     assert_eq!(chain_text(&failure), failure.to_string());
     assert!(std::error::Error::source(&failure).is_none());
+}
+
+#[test]
+fn derived_id_lengths_match_wire_limits() {
+    for length in 0..=161 {
+        for generation in 1..=2 {
+            let base = "a".repeat(length);
+            let result = reissued_client_request_id(&format!(" {base}\t"), generation);
+            assert_eq!(result.is_ok(), (5..=157).contains(&length));
+            if let Ok(id) = result {
+                assert_eq!(id, format!("{base}:r{generation}"));
+                std::assert_matches!(
+                    reissued_client_request_id(&id, 1),
+                    Err(ReissueError::BaseAlreadyReissued { .. })
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn derived_id_suffix_requires_ascii_digits() {
+    for suffix in [":r0", ":r003", ":r9999"] {
+        std::assert_matches!(
+            reissued_client_request_id(&format!("{BASE}{suffix}"), 1),
+            Err(ReissueError::BaseAlreadyReissued { .. })
+        );
+    }
+    for suffix in [":r", ":r1x", ":r2:other"] {
+        assert!(reissued_client_request_id(&format!("{BASE}{suffix}"), 1).is_ok());
+    }
+}
+
+const FAILED: (u16, &str) = (409, "CLIENT_REQUEST_ID_FAILED");
+
+fn scripted_reply(status: u16, code: &str, generation: u32) -> Result<u32, Error> {
+    if status == 202 {
+        return Ok(generation);
+    }
+    Err(Error::http(
+        HttpError::new(status, "/reply", "").with_code(Some(code.to_owned())),
+    ))
+}
+
+async fn check_reply_trace(trace: [(u16, &str); 3]) {
+    let mut seen = Vec::new();
+    let result = send_with_reissue(
+        BASE,
+        reissued_client_request_id,
+        Error::is_pre_handoff_client_request_id_conflict,
+        |id, generation| {
+            let (status, code) = trace[seen.len()];
+            seen.push((id, generation));
+            ready(scripted_reply(status, code, generation))
+        },
+    )
+    .await;
+    let first_terminal = trace.iter().position(|&answer| answer != FAILED);
+    let last = u32::try_from(first_terminal.unwrap_or(2)).expect("three generations");
+    assert_eq!(seen, ladder(last + 1), "{trace:?}");
+    assert_terminal(first_terminal.map(|i| trace[i]), last, result);
+}
+
+fn assert_terminal(
+    terminal: Option<(u16, &str)>,
+    last: u32,
+    result: Result<u32, ReissueFailure<Error, ReissueError>>,
+) {
+    match (terminal, result) {
+        (Some((202, _)), Ok(generation)) => assert_eq!(generation, last),
+        (Some((status, code)), Err(ReissueFailure::Rejected { generation, error })) => {
+            assert_eq!(generation, last);
+            assert_eq!(error.http_error().expect("HTTP failure").status(), status);
+            assert_eq!(error.http_error_code(), Some(code));
+        }
+        (None, Err(ReissueFailure::Exhausted { error })) => {
+            assert_eq!(error.http_error_code(), Some(FAILED.1));
+        }
+        (_, other) => panic!("unexpected outcome {other:?} for {terminal:?} at {last}"),
+    }
+}
+
+#[tokio::test]
+async fn every_reissue_trace_stops_at_the_first_terminal_result() {
+    let replies = [
+        FAILED,
+        (202, "accepted"),
+        (409, "CLIENT_REQUEST_ID_OUTCOME_UNKNOWN"),
+        (409, "CLIENT_REQUEST_ID_PAYLOAD_MISMATCH"),
+        (409, "CLIENT_REQUEST_ID_ALREADY_EXISTS"),
+        (429, "limited"),
+        (503, FAILED.1),
+    ];
+    let count = replies.len();
+    for n in 0..count.pow(3) {
+        let trace = [
+            replies[n / count / count],
+            replies[n / count % count],
+            replies[n % count],
+        ];
+        check_reply_trace(trace).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_second_derivation_retains_both_errors_and_stops() {
+    let sends = Sends::new(vec![Err(CONFLICT), Err(CONFLICT)]);
+    let result = send_with_reissue(
+        BASE,
+        |base, generation| match generation {
+            1 => Ok(format!("{base}:r1")),
+            _ => Err("cannot derive"),
+        },
+        is_conflict,
+        |id, generation| sends.send(id, generation),
+    )
+    .await;
+    assert_eq!(sends.seen(), ladder(2));
+    std::assert_matches!(
+        result,
+        Err(ReissueFailure::Underivable {
+            generation: 2,
+            conflict: CONFLICT,
+            error: "cannot derive"
+        })
+    );
 }

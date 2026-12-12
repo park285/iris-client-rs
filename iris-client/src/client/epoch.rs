@@ -69,6 +69,7 @@ impl Epoch {
 
 impl Inner {
     pub(crate) async fn auth_epoch(&self, deadline: Instant) -> Result<Arc<str>, Error> {
+        self.check_open()?;
         if Instant::now() >= deadline {
             let error = Error::from_kind(ErrorKind::DeadlineExceeded);
             return Err(transport_error("discover authentication epoch", error));
@@ -79,6 +80,7 @@ impl Inner {
         let _loading = bounded(deadline, async { Ok(self.epoch.loading.lock().await) })
             .await
             .map_err(|error| transport_error("wait for authentication epoch", error))?;
+        self.check_open()?;
         if let Some(value) = self.epoch.current() {
             return Ok(value);
         }

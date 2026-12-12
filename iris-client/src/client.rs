@@ -9,6 +9,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -205,6 +206,8 @@ impl ClientBuilder {
                 transport,
                 timeout,
                 epoch: Epoch::default(),
+                closed: AtomicBool::new(false),
+                closing: tokio::sync::Mutex::new(Closing::Pending),
             }),
         })
     }
@@ -249,6 +252,27 @@ pub struct Inner {
     timeout: Duration,
     http1_probe_only: bool,
     epoch: Epoch,
+    closed: AtomicBool,
+    closing: tokio::sync::Mutex<Closing>,
+}
+
+enum Closing {
+    Pending,
+    Running(tokio::task::JoinHandle<()>),
+    Complete,
+}
+
+impl Inner {
+    async fn close_transport(self: Arc<Self>) {
+        self.transport.close().await;
+    }
+
+    fn check_open(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::not_sent("", Some(Error::closed(None))));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -348,12 +372,37 @@ impl Client {
     }
 
     pub async fn close(&self) {
-        self.inner.transport.close().await;
+        self.inner.closed.store(true, Ordering::Release);
+        if matches!(self.inner.transport, Transport::Http1(_)) {
+            return;
+        }
+        self.finish_close().await;
+    }
+
+    async fn finish_close(&self) {
+        let mut closing = self.inner.closing.lock().await;
+        loop {
+            match &mut *closing {
+                Closing::Pending => {
+                    *closing =
+                        Closing::Running(tokio::spawn(Arc::clone(&self.inner).close_transport()));
+                }
+                Closing::Running(task) => {
+                    *closing = match task.await {
+                        Ok(()) => Closing::Complete,
+                        Err(error) if error.is_cancelled() => Closing::Pending,
+                        Err(error) => std::panic::resume_unwind(error.into_panic()),
+                    };
+                }
+                Closing::Complete => return,
+            }
+        }
     }
 }
 
 impl Client {
     pub async fn get_reply_status(&self, request_id: &str) -> Result<ReplyStatusSnapshot, Error> {
+        self.inner.check_open()?;
         let segment = safe_path_segment("request ID", request_id)
             .map_err(|error| error.context("get reply status"))?;
         let path = format!("{PATH_REPLY_STATUS}/{segment}");
@@ -373,6 +422,7 @@ impl Client {
         &self,
         request: &QueryMemberStatsRequest,
     ) -> Result<StatsResponse, Error> {
+        self.inner.check_open()?;
         let prepared = json_prepared(PATH_QUERY_MEMBER_STATS, request)?;
         self.inner
             .post_reply(&prepared, true)
@@ -384,6 +434,7 @@ impl Client {
         &self,
         request: &QueryRecentMessagesRequest,
     ) -> Result<RecentMessagesResponse, Error> {
+        self.inner.check_open()?;
         let prepared = json_prepared(PATH_QUERY_RECENT_MESSAGES, request)?;
         self.inner
             .post_reply(&prepared, true)
@@ -462,6 +513,7 @@ impl Client {
         &self,
         request: &MediaChunkRequest,
     ) -> Result<MediaChunkResponse, Error> {
+        self.inner.check_open()?;
         let normalized = media::normalize_request(request)
             .map_err(|error| error.context("validate media chunk request"))?;
         let prepared = json_prepared(media::PATH_MEDIA_CHUNK, &normalized)?;
@@ -476,6 +528,7 @@ impl Client {
     }
 
     pub async fn ping(&self) -> Result<(), Error> {
+        self.inner.check_open()?;
         let inner = &self.inner;
         let deadline = Instant::now() + PING_TIMEOUT.min(inner.timeout);
         inner
