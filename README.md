@@ -6,10 +6,10 @@ Iris API와 webhook v3 연동을 위한 Rust SDK 저장소입니다. 크레이�
 
 ```toml
 [dependencies]
-iris-client-rs = "0.3.2"
+iris-client-rs = "0.3.3"
 ```
 
-위 예시는 두 봇이 사용하던 레지스트리 버전입니다. 종료 후 전송 거부와 미디어 범위 검사는 0.3.2 이후 변경입니다. 코드에서는 `iris_client`로 가져다 씁니다.
+0.3.3부터 종료한 클라이언트는 새 요청을 받지 않으며 파일 크기 한도를 벗어난 미디어 요청은 전송 전에 거절합니다. 코드에서는 `iris_client`로 가져다 씁니다.
 
 ```rust
 use iris_client::Client;

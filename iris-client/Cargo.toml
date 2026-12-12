@@ -1,6 +1,6 @@
 [package]
 name = "iris-client-rs"
-version = "0.3.2"
+version = "0.3.3"
 description = "HTTP/3 API client and webhook SDK for Iris"
 edition.workspace = true
 rust-version.workspace = true
