@@ -48,6 +48,7 @@ jobs:
             echo "code=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
+          [[ "$(git rev-parse HEAD)" == "${HEAD_SHA}" ]] || exit 1
           base_ref="${PR_BASE}"
           if [[ -z "${base_ref}" ]]; then
             base_ref="${PUSH_BEFORE}"
@@ -56,7 +57,10 @@ jobs:
             echo "code=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          mapfile -t changed < <(git diff --name-only "${base_ref}...${HEAD_SHA}")
+          paths="$(mktemp)"
+          trap 'rm -f -- "$paths"' EXIT
+          git diff --no-renames --no-ext-diff --name-only -z "${base_ref}...${HEAD_SHA}" -- >"$paths"
+          mapfile -d '' -t changed <"$paths"
           for path in "${changed[@]}"; do
             if [[ "${path}" == *.md || "${path}" == docs/* || "${path}" == .gitignore || "${path}" == LICENSE ]]; then
               continue

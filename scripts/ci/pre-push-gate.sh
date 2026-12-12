@@ -8,7 +8,8 @@ cd "${ROOT_DIR}"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
 
 if [[ "${FULL_PRE_PUSH:-false}" != "true" && -n "${BASE_SHA:-}" && -n "${HEAD_SHA:-}" ]]; then
-  if git diff --quiet --no-ext-diff "${BASE_SHA}" "${HEAD_SHA}" -- . ':(exclude)*.md'; then
+  [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || exit 1
+  if git diff --quiet --no-renames --no-ext-diff "${BASE_SHA}" "${HEAD_SHA}" -- . ':(exclude)*.md'; then
     echo "[pre-push] documentation-only change; skipping Rust gate"
     exit 0
   else
