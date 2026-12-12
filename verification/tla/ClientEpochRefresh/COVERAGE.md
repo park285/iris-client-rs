@@ -10,29 +10,38 @@
 |---|---|
 | `Lookup`, `Acquire` | `client/epoch.rs`의 `auth_epoch`가 캐시를 읽고 비어 있으면 로딩 잠금을 기다린다. 잠금을 얻고 캐시를 다시 검사한다. `SingleLoader`는 진행 중인 조회 수를 세고 `ReuseLoadedEpoch`는 이미 채워진 캐시에서 대기자가 새 조회를 시작하는지 검사한다. |
 | `Store`, `Stop` | `fetch_auth_epoch`가 조회한 값을 저장하고 잠금을 놓는다. 실패·취소는 대기 또는 조회 중에도 종료할 수 있다. 서버가 바뀌는 동안 앞선 값의 조회가 완료될 수 있다. |
-| `Send`, `Respond` | `client/exchange.rs`의 `sign`, `dispatch`, `execute`와 `client/epoch.rs`의 `should_refresh`, `forget`이다. 유효하게 서명한 요청에 대한 401과 정확한 `AUTH_EPOCH_MISMATCH` 조합을 `mismatch`로 둔다. 다른 401과 나머지 종결 결과를 구별한다. |
+| `Authorize`, `Send`, `Respond` | `client/exchange.rs`의 `sign`, `dispatch`, `execute`와 `client/epoch.rs`의 `should_refresh`, `forget`이다. 유효하게 서명한 요청에 대한 401과 정확한 `AUTH_EPOCH_MISMATCH` 조합을 `mismatch`로 둔다. 다른 401과 나머지 종결 결과를 구별한다. |
 | 서버 교체와 시간 진행 | epoch 1부터 단조 증가시킨다. 시각 0·1·2는 기한 1의 전·경계·후다. `SameRequestAndDeadline`은 최초 ID·본문 토큰·절대 기한을 비교한다. 모든 비동기 작업이 기한에 정확히 중단된다는 주장은 하지 않는다. |
 
 `LateMismatchKeepsNewEpoch`와 `MismatchEvictsUsedEpoch`는 캐시 갱신 직후를 관찰한다. 두 번째 불일치 때에도 사용한 값은 지워야 한다. `RefreshNeedsMismatch`와 `AtMostOneRefresh`는 갱신 허가와 실제 발신 횟수를 각각 본다. 한 SDK 호출에서 최초 발신을 포함해 두 번까지 허용한다.
+
+종료 표식 설정은 캐시 조회, 대기자의 잠금 획득, 재서명과 최종 발신 허가 사이에 일어날 수 있다. `ClosedBlocksNewWork`는 종료를 관측한 뒤 시작하는 새 조회와 발신 허가를 금지한다. 이미 허가된 호출은 이후 발신할 수 있다. 불일치 응답을 처리하는 `should_refresh`가 재서명을 요청해도 `sign`에서 다시 종료 여부를 검사한다. 대기 중 취소와 종료에 따른 중단은 `Stop`으로 합친다.
+
+`FirstMismatchRequestsRefresh`는 첫 번째 유효한 불일치 응답을 처리하면 재서명을 요청하는지 본다. 기존의 갱신 횟수 상한만으로는 갱신을 완전히 생략하는 결함을 잡을 수 없었다. `TerminalKeepsCache`는 불일치가 아닌 응답이 캐시를 그대로 두는지 검사한다.
 
 ## 결과와 반증
 
 | 설정 | 요청 수·시작 캐시·서버 교체 상한 | 생성 / 고유 / 깊이 |
 |---|---|---|
-| `ClientEpochRefresh.cfg` | 2개, 없음, 1회 | 4,360 / 1,359 / 20 |
-| `ConcurrentRefresh.cfg` | 3개, epoch 1, 1회 | 75,313 / 17,802 / 24 |
-| `RepeatedMismatch.cfg` | 1개, epoch 1, 2회 | 371 / 135 / 13 |
+| `ClientEpochRefresh.cfg` | 2개, 없음, 1회 | 12,680 / 3,438 / 25 |
+| `ConcurrentRefresh.cfg` | 3개, epoch 1, 1회 | 253,240 / 53,244 / 31 |
+| `RepeatedMismatch.cfg` | 1개, epoch 1, 2회 | 983 / 306 / 16 |
+| `ColdRotation.cfg` | 3개, 없음, 2회 | 1,291,229 / 253,626 / 36 |
 
-정상 설정 세 개는 대기 상태 0개로 종료 0이다. 아래 변형은 각각 해당 불변식에서 종료 12였다.
+정상 설정 네 개는 대기 상태 0개로 종료 0이다. 아래 변형은 각각 해당 불변식에서 종료 12였다.
 
 | 변형 | 위반한 불변식 |
 |---|---|
+| `SkipRefresh`, `ForgetOnTerminal` | 각각 `FirstMismatchRequestsRefresh`, `TerminalKeepsCache` |
+| `LoadAfterClose`, `RetryAfterClose` | 각각 종료 뒤 새 조회와 재발신을 허가해 `ClosedBlocksNewWork` 위반 |
 | `NoLoadLock`, `SkipCacheRecheck` | 각각 `SingleLoader`, `ReuseLoadedEpoch` |
 | `ForgetNewer`, `KeepSecond` | 각각 `LateMismatchKeepsNewEpoch`, `MismatchEvictsUsedEpoch` |
 | `Any401`, `RefreshTwice` | 각각 `RefreshNeedsMismatch`, `AtMostOneRefresh` |
 | `RenewDeadline`, `ReplaceBody`, `ReplaceId` | `SameRequestAndDeadline` |
 
 `ForgetNewer`의 반례는 두 요청이 epoch 1을 쓴 뒤 먼저 실패한 요청이 2를 저장하고, 늦은 실패가 2를 지우는 순서다. 실제 `forget`은 저장값과 사용값이 같을 때만 지운다. `late_epoch_error_cannot_evict_the_refreshed_value`는 로컬 서버에서 늦은 응답을 보류했다가 다른 요청이 성공한 뒤 풀어 총 조회 2회와 발신 4회를 확인한다. `refresh_replays_every_protected_body_under_the_next_epoch`는 실제 본문·Content-Type과 서명 변경을 검사한다.
+
+구현 시험 `repeated_restart_refreshes_once_and_forgets_the_epoch`는 같은 캐시를 공유하는 클론으로 두 번째 호출을 시작한다. 두 번째 오류에서 캐시를 지우지 않는 임시 Rust 구현으로 재생했다. 매 호출마다 새 클라이언트를 만들던 이전 시험은 통과했고, 수정한 시험은 다섯 번째 요청이 조회가 아닌 점을 검출했다. `unrelated_refusal_preserves_the_cached_epoch`는 불일치로 볼 수 없는 일곱 응답에서 다음 호출도 같은 캐시를 쓰는지 확인한다. `close_while_waiting_for_a_mismatch_prevents_rediscovery`는 응답을 보류한 채 다른 클론을 종료하면 최초 조회와 발신 이후 새 요청이 없는지 확인한다.
 
 서명 알고리즘, H3 내부 연결 재시도, HTTP 오류 본문 파싱, 실제 전달과 재발급 세대는 제외한다. 인증 거절이 실제 발송보다 앞선다는 전제는 Iris 서버 시험이 맡는다.
 

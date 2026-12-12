@@ -9,17 +9,23 @@
 | 같은 함수의 세대 증가 | `Valid.generations`는 임의의 시작 세대에서 호출 번호가 연속이고 호출 수가 남은 세대 예산 + 1 이하임을 증명한다. `max_three`는 세대 0과 예산 2에 적용한다. |
 | `has_reissue_suffix`, `reissued_client_request_id`, `client.rs`의 `validate_client_request_id` | `suffix_distinct`, `candidate_length`, `reissue_exact`, `no_nested_suffix`는 허용된 두 접미사의 구별, 후보 길이 8~160과 원본 길이 5~157의 대응, 허용 문자와 접미사 중첩 거절을 다룬다. |
 
+`standard_trace`는 표준 파생 함수를 실제 루프의 `Valid`에 연결한다. 호출 이력은 원본, 원본과 `:r1`, 원본과 `:r1`과 `:r2` 중 하나다. `standard_ids_unique`는 이 이력에서 ID가 중복되지 않음을 증명한다. 생성에 실패하면 더 짧은 이력에서 멈춘다. 파생 실패 원인의 종류는 이 증명에서 한 값으로 추상화했다.
+
+`dispatch_bound`와 `max_six`는 세대별 콜백마다 보호 요청을 한 번 호출하고 인증 갱신으로 한 번까지 재발신한다는 가정에서 최대 6회라는 상한을 증명한다. 갱신 여부는 세대별 불리언이며 전송 전 실패는 1회로 과대계상할 수 있다. 실제 갱신 상한은 [ClientEpochRefresh](../../tla/ClientEpochRefresh/COVERAGE.md)와 대조한다. 별도 epoch 조회나 전송 계층 내부의 재연결은 이 횟수에 포함되지 않는다.
+
 입력 ID는 공백 제거가 끝난 바이트열이며 세대 0은 파생 검사를 거치지 않는다. `Bool`은 유효한 파생 세대 1·2를 구분한다. 세대 범위 밖의 오류 종류, Unicode 공백 처리 및 Rust 문자열 파싱은 실제 시험에서 확인한다. 전송 함수는 세대와 ID에 대한 결과, 파생 함수는 고정 원본을 캡처한 세대별 결과다. `pending`은 아직 반환되지 않은 콜백을 포함하는 접두사다. 콜백의 종료, 임의의 외부 판정 함수, 영속 본문 재현, 메시지 전달이나 해시 무충돌은 보장하지 않는다.
 
 ## 실행과 반증
 
 ```sh
 bash scripts/ci/verify-tools.sh formal
-cargo test --locked -p iris-client-rs --lib -- reply::tests:: error::tests::client_request_id_conflict_predicates
+cargo test --locked -p iris-client-rs --lib -- reply::tests:: error::tests::client_request_id_conflict_predicates h3_refresh_and_reissue_have_separate_budgets
 ```
 
-Lean 4.36.0에서 빌드와 131개 선언의 공리 감사를 통과했다. `every_reissue_trace_stops_at_the_first_terminal_result`는 실제 함수에 7종 결과의 3단계 조합 343개를 입력하고 첫 종결 위치와 실제 호출 ID·세대·오류를 대조한다. 별도 시험으로 0~161바이트 원본과 두 세대, 숫자 접미사, 두 번째 파생 실패를 확인했다.
+Lean 4.36.0에서 빌드와 153개 선언의 공리 감사를 통과했다. `every_reissue_trace_stops_at_the_first_terminal_result`는 실제 함수에 7종 결과의 3단계 조합 343개를 입력하고 첫 종결 위치와 실제 호출 ID·세대·오류를 대조한다. `h3_refresh_and_reissue_have_separate_budgets`는 로컬 H3 서버에서 401, 409, 401, 409, 401, 202 순서로 응답했다. epoch 조회 4회와 발신 6회, 같은 세대의 본문 일치 및 서로 다른 epoch의 서명, 세 세대의 ID를 확인했다. 별도 시험으로 0~161바이트 원본과 두 세대, 숫자 접미사, 두 번째 파생 실패를 확인했다.
 
 저장소 밖 복사본에서 `lake build --wfail`로 여덟 변형이 각각 종료 1로 실패했다. HTTP 상태 또는 충돌 코드를 바꾸면 `conflict_exact`, 세대 건너뛰기·파생 실패 세대 오류·소진 후 추가 호출은 `run_valid`, 접미사 동일화는 `suffix_distinct`, 길이 상한 축소와 중첩 허용은 `reissue_exact`에서 막혔다.
+
+추가로 두 번째 파생에 첫 번째 접미사를 재사용하면 `standard_trace`가, 갱신한 세대의 발신을 3회로 늘리면 `dispatch_bound`가 각각 종료 1로 실패했다.
 
 동기화 커밋: 73e6391750d666a86550fceea32f4d3ac741e4f8. 구현과 함께 이 변경에서 추가한 대조 시험도 검토했다. `seal.sha256`은 구현·오라클·증명·Lake 설정과 도구 핀을 감시한다.

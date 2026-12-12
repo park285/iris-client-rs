@@ -17,6 +17,8 @@
 
 기본 H3 설정은 생성 20,794개, 고유 5,916개, 깊이 23이었다. `Http1.cfg`는 생성 311개, 고유 133개, 깊이 11이었다. 둘 다 큐 0개와 종료 0을 확인했다.
 
+`FiniteClose.cfg`는 H3와 같은 5,916개 고유 상태에서 `CloseSettles`도 검사했다. 두 클론이 각각 한 번 종료를 시도하고, 대기 취소는 각 한 번, 런타임 유실은 전체 한 번까지다. 진행 가능한 전이를 무한정 미루지 않는 `WF_vars(Advance)`를 가정한다. 이때 모든 종료 대기자가 취소 또는 반환되고, 실행 중인 정리 작업과 잠금 소유자가 남지 않는다. 반환한 대기자가 있으면 정리 작업의 정상 종료도 확인했다. 모든 대기자가 취소됐다면 작업 결과를 수거할 대기자가 없을 수 있다. 임시 사본에서 약한 공정성을 제거하면 무한 정지 경로가 생겨 종료 13으로 실패했다.
+
 | 변형 | 종료 12로 확인한 위반 |
 |---|---|
 | `SkipDispatchCheck` | 서명 후 종료됐는데도 허가해 `NoNewAdmission` 위반 |
@@ -25,7 +27,7 @@
 | `CancelledAsComplete` | 작업 취소를 완료로 처리해 `CompleteRequiresJoin` 위반 |
 | `ReopenOnDrop` | 종료 대기 취소로 새 작업을 허용해 `ClosedStaysClosed` 위반 |
 
-`close_after_signing_refuses_dispatch_on_a_clone`은 한 클론의 서명 후 다른 클론을 종료하고 실제 전송 요청이 0건인지 확인한다. `client/tests/closed.rs`는 이미 발신한 HTTP/1.1 요청, 종료 대기자 취소와 런타임 교체를 검사한다. 정리 태스크 패닉, QUIC 종료 패킷의 도달, 모든 응답의 성공, 종료 작업이 반드시 끝난다는 진행성은 제외한다.
+`close_after_signing_refuses_dispatch_on_a_clone`은 한 클론의 서명 후 다른 클론을 종료하고 실제 전송 요청이 0건인지 확인한다. `client/tests/closed.rs`는 이미 발신한 HTTP/1.1 요청, 종료 대기자 취소와 런타임 교체를 검사한다. 정리 태스크 패닉, QUIC 종료 패킷의 도달, 모든 응답의 성공, 실제 런타임에서 정리 작업이 반드시 끝난다는 보장은 제외한다.
 
 ```sh
 TLC_WORKERS=2 bash scripts/ci/verify-tools.sh formal

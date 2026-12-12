@@ -138,4 +138,66 @@ theorem no_nested_suffix (base : Id) (first second : Bool) :
     cases first <;> simp [hasSuffix, suffix, digit, List.reverse_append] <;> rfl
   simp [reissue, h]
 
+def candidate (base : Id) (second : Bool) : Except Nat Id :=
+  match reissue base second with
+  | some rid => .ok rid
+  | none => .error 0
+
+def standard (base : Id) : Derive
+  | 1 => candidate base false
+  | 2 => candidate base true
+  | _ => .error 0
+
+private theorem candidate_eq {base output : Id} {second : Bool}
+    (h : candidate base second = .ok output) : output = base ++ suffix second := by
+  have ok : reissue base second = some output := by
+    unfold candidate at h
+    split at h <;> simp_all
+  exact ((reissue_exact base second output).mp ok).2.2.2.2
+
+theorem standard_trace (base : Id) (v : Valid send (standard base) 0 base 2 calls out) :
+    calls = [(0, base)] ∨
+    calls = [(0, base), (1, base ++ suffix false)] ∨
+    calls = [(0, base), (1, base ++ suffix false), (2, base ++ suffix true)] := by
+  cases v with
+  | advance _ _ ok tail =>
+    have eq := candidate_eq (second := false) (base := base) ok
+    subst_vars
+    cases tail with
+    | advance _ _ ok last =>
+      have eq := candidate_eq (second := true) (base := base) ok
+      subst_vars
+      cases last <;> exact Or.inr (Or.inr rfl)
+    | _ => exact Or.inr (Or.inl rfl)
+  | _ => exact Or.inl rfl
+
+theorem standard_ids_unique (send : Send) (base : Id) :
+    ((run send (standard base) 0 base 2).1.map Prod.snd).Nodup := by
+  have longer (b : Bool) : base ≠ base ++ suffix b := by
+    intro eq
+    have len := congrArg List.length eq
+    simp [suffix] at len
+  have diff : suffix false ≠ suffix true := by simpa using suffix_distinct []
+  rcases standard_trace base (run_valid send (standard base) 0 base 2) with h | h | h <;>
+    rw [h] <;> simp [longer, diff]
+
+def dispatches (refreshed : Nat → Bool) : Calls → Nat
+  | [] => 0
+  | (g, _) :: rest => (if refreshed g then 2 else 1) + dispatches refreshed rest
+
+theorem dispatch_bound (refreshed : Nat → Bool) (calls : Calls) :
+    dispatches refreshed calls ≤ 2 * calls.length := by
+  induction calls with
+  | nil => simp [dispatches]
+  | cons call rest ih =>
+    cases call
+    simp only [dispatches, List.length_cons]
+    split <;> omega
+
+theorem max_six (send : Send) (derive : Derive) (base : Id) (refreshed : Nat → Bool) :
+    dispatches refreshed (run send derive 0 base 2).1 ≤ 6 := by
+  have n := max_three send derive base
+  have d := dispatch_bound refreshed (run send derive 0 base 2).1
+  omega
+
 end ReplyReissue

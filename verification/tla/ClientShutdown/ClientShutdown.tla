@@ -80,12 +80,21 @@ CancelWaiter(i) ==
     /\ closed' = (Mutation # "ReopenOnDrop")
     /\ UNCHANGED <<jobs, lostRuntime, joined, calls, badAdmission>>
 
-Next ==
+Advance ==
     \/ \E i \in Clients : Check(i) \/ Dispatch(i) \/ Return(i) \/ StartClose(i)
                          \/ Lock(i) \/ CancelWaiter(i) \/ ReturnClose(i)
     \/ Spawn \/ FinishTask \/ LoseRuntime \/ Join
+Next ==
+    \/ Advance
     \/ /\ \A i \in Clients : calls[i] \in {"closed", "returned"} /\ closers[i] \in {"dropped", "done"}
        /\ UNCHANGED vars
+
+FairSpec == Init /\ [][Next]_vars /\ WF_vars(Advance)
+CloseSettles ==
+    <> ( /\ jobs = 0
+         /\ owner = 0
+         /\ \A i \in Clients : closers[i] \in {"dropped", "done"}
+         /\ (H3 /\ (\E i \in Clients : closers[i] = "done") => cleanup = "complete" /\ joined))
 
 NoNewAdmission == ~badAdmission
 PreserveDispatchedResult == \A i \in Clients : calls[i] # "overwritten"
