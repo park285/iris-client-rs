@@ -234,6 +234,7 @@ impl Client {
         payload: ReplyPayload<'_>,
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
+        self.inner.check_open()?;
         match payload {
             ReplyPayload::Text { text, mentions } => self
                 .send_text(&TextReply::text(room, text, mentions), meta)
@@ -296,6 +297,7 @@ impl Client {
         image: impl Into<Bytes>,
         options: &ImageOptions,
     ) -> Result<ReplyAcceptedResponse, Error> {
+        self.inner.check_open()?;
         self.send_reply(
             room,
             ReplyPayload::image(image.into(), options.content_type.clone()),
