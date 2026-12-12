@@ -50,4 +50,6 @@ TLC_WORKERS=2 bash scripts/ci/verify-tools.sh formal
 cargo test --locked -p iris-client-rs --lib -- client::tests::epoch:: client::tests::outcome::
 ```
 
-동기화 커밋: 73e6391750d666a86550fceea32f4d3ac741e4f8. 구현과 함께 이 변경에서 추가한 대조 시험도 검토했다. `seal.sha256`은 검토한 소스와 설정, Tokio·H3 버전을 감시한다.
+동기화 커밋: 73a29ea57a1832c74d1eccd63e835bb8b37843de. 구현과 함께 이 변경에서 추가한 대조 시험도 검토했다. `seal.sha256`은 검토한 소스와 설정, Tokio·H3 버전을 감시한다.
+
+Tokio 1.54.2의 런타임 깨우기와 예외 처리 변경을 대조했습니다. 인증 갱신·종료 상태와 네트워크 전송 전 확인의 순서와 모델의 가정은 유지됩니다. 이 모델은 내부 런타임에서 연쇄적으로 발생한 패닉을 다루지 않습니다.
