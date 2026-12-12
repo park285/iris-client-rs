@@ -185,3 +185,24 @@ async fn media_chunk_posts_a_signed_trimmed_request() {
         serde_json::to_value(media_request("message-1")).expect("request JSON")
     );
 }
+
+#[tokio::test]
+async fn media_chunk_invalid_offsets_are_rejected_before_discovery_or_dispatch() {
+    let server = serve_protected(|turn| ready(success_for(&turn.request))).await;
+    let client = server.client();
+    for (offset, expected) in [
+        (30 * 1024 * 1024, "offset must be less than"),
+        (30 * 1024 * 1024 + 1, "offset must be less than"),
+        (i64::MAX, "offset plus length overflows int64"),
+    ] {
+        let mut request = media_request("message-1");
+        request.offset = offset;
+        let error = client
+            .fetch_media_chunk(&request)
+            .await
+            .expect_err("invalid offset");
+        let message = chain_text(&error);
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(server.requests().is_empty());
+}
