@@ -66,6 +66,10 @@ jobs:
           done
           echo "code=false" >> "${GITHUB_OUTPUT}"
 
+      - name: Formal verification
+        if: ${{ steps.detect.outputs.code == 'true' }}
+        run: bash scripts/ci/verify-tools.sh formal --require tla/ClientEpochRefresh --require tla/ClientShutdown --require lean/ReplyReissue
+
       - name: Install pinned Rust toolchain
         if: ${{ steps.detect.outputs.code == 'true' }}
         run: |

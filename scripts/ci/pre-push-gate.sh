@@ -18,6 +18,6 @@ if [[ "${FULL_PRE_PUSH:-false}" != "true" && -n "${BASE_SHA:-}" && -n "${HEAD_SH
 fi
 
 bash scripts/ci/verify-tools.sh scan
-bash scripts/ci/verify-tools.sh formal
+bash scripts/ci/verify-tools.sh formal --require tla/ClientEpochRefresh --require tla/ClientShutdown --require lean/ReplyReissue
 make rust rust-audit
 echo "[pre-push] iris-client-rs gate passed"

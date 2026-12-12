@@ -1,0 +1,6 @@
+name = "ReplyReissue"
+version = "0.1.0"
+defaultTargets = ["ReplyReissue"]
+
+[[lean_lib]]
+name = "ReplyReissue"

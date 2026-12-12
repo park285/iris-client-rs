@@ -19,7 +19,8 @@ Usage: verify-tools.sh <command> [args...]
   tla2tools-path            print the pinned tla2tools.jar path
   tlc SPEC.tla [CONFIG.cfg] run TLC on one model (default config: SPEC with .cfg)
   lake [args...]            run Lake under the pinned elan
-  formal [--update-seal]    run verification/tla/<Model>/*.cfg (0), mutations/*.cfg (12), Lean builds, and verify/update seal.sha256
+  formal [--update-seal] [--require AREA/NAME]...
+                            verify all TLA+ and Lean projects and seals, requiring the named tla/Model or lean/Project
 EOF
   exit 2
 }
@@ -142,7 +143,7 @@ run_tlc() {
   trap 'tlc_abort 130' INT
   trap 'tlc_abort 143' TERM
   tlc_meta="$(mktemp -d)" || return 1
-  (cd "$(dirname -- "$spec")" && exec timeout --foreground "$TLC_TIMEOUT_SECONDS" java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+  (cd "$(dirname -- "$spec")" && exec timeout --foreground "$TLC_TIMEOUT_SECONDS" java -XX:+UseParallelGC -Djava.io.tmpdir="$tlc_meta" -cp "$jar" tlc2.TLC \
     -workers "${TLC_WORKERS:-auto}" -metadir "$tlc_meta" -config "$config" "$(basename -- "$spec")") &
   wait "$!" || status=$?
   rm -r -f -- "$tlc_meta"
@@ -221,9 +222,9 @@ run_scan() {
   return "$status"
 }
 
-lean_modules() {
-  local project="${1%/}" lib="${1%/}/.lake/build/lib/lean" module root roots=() declared
-  [[ -d "$lib" ]] || return 0
+lean_modules() (
+  local project="${1%/}" source module root roots=() declared
+  shopt -s globstar nullglob
   declared="$(grep -c -E '(^|[^[:alnum:]_])srcDir([^[:alnum:]_]|$)' "$project/lakefile.toml" || true)"
   mapfile -t roots < <(sed -n -E "s/^[[:space:]]*srcDir[[:space:]]*=[[:space:]]*([\"'])([^\"']*)\\1[[:space:]]*\$/\\2/p" "$project/lakefile.toml")
   if ((declared != ${#roots[@]})); then
@@ -231,15 +232,14 @@ lean_modules() {
     return 1
   fi
   ((${#roots[@]})) || roots=(.)
-  while IFS= read -r module; do
-    for root in "${roots[@]}"; do
-      if [[ -f "$project/$root/${module//.//}.lean" ]]; then
-        printf '%s\n' "$module"
-        break
-      fi
+  for root in "${roots[@]}"; do
+    for source in "$project/$root"/**/*.lean; do
+      module="${source#"$project/$root/"}"
+      module="${module%.lean}"
+      printf '%s\n' "${module//\//.}"
     done
-  done < <(cd "$lib" && find . -type f -name '*.olean' -print | sed -e 's|^\./||' -e 's|\.olean$||' -e 's|/|.|g' | sort)
-}
+  done
+)
 
 seal_entry_hash() {
   local entry="$1" pkg pkg_list repo_real target_real
@@ -305,10 +305,15 @@ check_seal_file() {
 }
 
 run_formal() {
-  local update_seal=0 model name config mut project modules=() ran=0 status=0 mut_status seal
+  local update_seal=0 model name config mut project module_names modules=() ran=0 status=0 mut_status seal
   while (($# > 0)); do
     case "$1" in
       --update-seal) update_seal=1 ;;
+      --require)
+        [[ ${2:-} =~ ^(tla|lean)/[A-Za-z][A-Za-z0-9_]*$ ]] || usage
+        [[ -f "$REPO_ROOT/verification/$2/seal.sha256" ]] || fail "required verification target or seal missing: $2"
+        shift
+        ;;
       *) usage ;;
     esac
     shift
@@ -349,12 +354,13 @@ run_formal() {
     ran=1
     printf 'verify-tools: lake build --wfail %s\n' "${project#"$REPO_ROOT"/}"
     if (cd "$project" && run_lake build --wfail); then
-      mapfile -t modules < <(lean_modules "$project")
-      if ((${#modules[@]} == 0)); then
-        printf 'verify-tools: %s has no built project modules to audit\n' "${project#"$REPO_ROOT"/}" >&2
+      if ! module_names="$(lean_modules "$project")" || [[ -z "$module_names" ]]; then
+        printf 'verify-tools: %s has no project modules to audit\n' "${project#"$REPO_ROOT"/}" >&2
         status=1
       else
-        (cd "$project" && run_lake env lean --run "$SCRIPT_DIR/lean-axiom-audit.lean" "${modules[@]}") || status=1
+        mapfile -t modules <<< "$module_names"
+        (cd "$project" && run_lake build --wfail "${modules[@]/#/+}" &&
+          run_lake env lean --run "$SCRIPT_DIR/lean-axiom-audit.lean" "${modules[@]}") || status=1
       fi
     else
       status=1
@@ -362,14 +368,16 @@ run_formal() {
   done
   for seal in "$REPO_ROOT"/verification/tla/*/seal.sha256 "$REPO_ROOT"/verification/lean/*/seal.sha256; do
     [[ -f "$seal" ]] || continue
-    ran=1
     if ((update_seal == 1 && status != 0)); then
       printf 'verify-tools: skipping --update-seal due to prior failure\n' >&2
       break
     fi
     check_seal_file "$seal" "$update_seal" || status=1
   done
-  ((ran == 1 || status != 0)) || printf 'verify-tools: no formal verification under %s/verification\n' "$REPO_ROOT"
+  if ((ran == 0 && status == 0)); then
+    [[ "$SCRIPT_DIR" == "$REPO_ROOT/tools/lint" ]] || fail "no formal verification under $REPO_ROOT/verification"
+    printf 'verify-tools: no formal verification under %s/verification\n' "$REPO_ROOT"
+  fi
   return "$status"
 }
 

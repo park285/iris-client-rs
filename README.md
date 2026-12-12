@@ -6,10 +6,10 @@ Iris API와 webhook v3 연동을 위한 Rust SDK 저장소입니다. 크레이�
 
 ```toml
 [dependencies]
-iris-client-rs = "0.2"
+iris-client-rs = "0.3.2"
 ```
 
-코드에서는 `iris_client`로 가져다 씁니다.
+위 예시는 두 봇에서 사용하는 레지스트리 버전입니다. 아래 종료 동작은 이 브랜치의 소스에 적용됩니다. 코드에서는 `iris_client`로 가져다 씁니다.
 
 ```rust
 use iris_client::Client;
@@ -44,7 +44,8 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 - 시스템 시계가 Unix epoch보다 앞서면 0으로 서명하지 않고 오류를 돌려줍니다.
 - webhook 수락기(admitter)가 오류를 내거나 제한 시간을 넘기면 503 응답과 함께 `tracing` 경고를 남깁니다. UTF-8이 아닌 헤더 값은 없는 값으로 보며, 미인증 요청에는 `401`을 우선 반환하고 서명 검증 이후 `Content-Type` 미충족 시 Nonce를 소진하지 않고 `415`를 반환합니다.
 - 요청에 `Accept-Encoding`·`User-Agent`를 자동으로 넣지 않으며 로그는 `tracing`으로 남깁니다.
-- `/reply`는 한 번만 보냅니다. 429 응답이나 전송 오류 재시도는 `Error::is_retryable`과 `HttpError::retry_after()`를 보는 호출부가 정합니다. `Client::close` 이후 오류는 `Error::is_closed()`가 참이고 `is_retryable()`은 거짓입니다.
+- `/reply`에서 401과 `AUTH_EPOCH_MISMATCH`가 함께 확인되면 최초 기한 안에서 같은 요청을 한 번만 재서명해 전송합니다. 새 ID를 사용하는 재발급은 표준 판정 기준으로 409와 `CLIENT_REQUEST_ID_FAILED`가 함께 확인될 때만 진행합니다. 429 응답이나 전송 오류 재시도는 `Error::is_retryable`과 `HttpError::retry_after()`를 보는 호출부가 정합니다.
+- `Client::close`가 실행되기 시작하면 모든 clone에서 새 요청을 거부하며 `Error::is_closed()`·`is_not_sent()`는 참, `is_retryable()`은 거짓입니다. HTTP/1.1 상태 확인에도 적용됩니다. 종료를 기다리는 future를 취소해도 H3 전송기 정리는 계속되며 다음 `close`가 같은 정리의 완료를 기다립니다. 정리 작업의 runtime이 종료되면 다음 runtime의 `close`가 정리를 다시 완료합니다. HTTP/1.1 종료는 runtime 없이 즉시 완료합니다. 이미 발신한 요청의 결과는 유지하며 HTTP/1.1 진행 요청의 완료를 기다리는 보장은 없습니다.
 - `Error`는 `thiserror` 기반 대수적 `#[non_exhaustive] ErrorKind`를 사용하며 `Display`에 전체 원인 체인을 출력합니다(`chain_text` 재노출). `HttpError`·`TransportError`의 `url()`·`body()`는 생성 시점에 비밀 값을 마스킹해 저장합니다.
 
 ## 빌드와 검사
@@ -53,7 +54,10 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 make rust
 make rust-audit
 bash scripts/ci/verify-tools.sh scan
+bash scripts/ci/verify-tools.sh formal --require tla/ClientEpochRefresh --require tla/ClientShutdown --require lean/ReplyReissue
 ```
+
+형식 검증은 [epoch 갱신](verification/tla/ClientEpochRefresh/COVERAGE.md), [종료 경합](verification/tla/ClientShutdown/COVERAGE.md), [답장 재발급](verification/lean/ReplyReissue/COVERAGE.md)을 다룹니다. 각 문서에 가정과 대조 시험을 기록했습니다.
 
 `make rust`는 `cargo fmt` 확인, clippy 게이트, `cargo test --workspace --locked`를 실행합니다. `make rust-audit`는 `cargo audit`와 `cargo deny`를 실행합니다.
 
