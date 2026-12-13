@@ -82,6 +82,17 @@ fn with_body(
 
 #[tokio::test]
 async fn header_rejection_never_reads_the_body() {
+    let request = with_header(
+        signed(VALID_BODY, VALID_ID, "nonce-media-body"),
+        &http::header::CONTENT_TYPE,
+        "text/plain",
+    );
+    let (request, polls) = with_body(request, None);
+    assert_eq!(
+        Fixture::new().handler.handle(request).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
     let mut missing_id = signed(VALID_BODY, VALID_ID, "nonce-message-id-body");
     missing_id.headers_mut().remove(IRIS_MESSAGE_ID);
     let requests = [
@@ -95,6 +106,11 @@ async fn header_rejection_never_reads_the_body() {
             signed(VALID_BODY, VALID_ID, "nonce-version-body"),
             &IRIS_SIGNATURE_VERSION,
             "v9",
+        ),
+        with_header(
+            signed(VALID_BODY, VALID_ID, "nonce-signature-body"),
+            &crate::hmac::IRIS_SIGNATURE,
+            "deadbeef",
         ),
         missing_id,
     ];
@@ -396,8 +412,20 @@ fn builder_rejects_zero_timeouts_and_normalizes_zero_body_limit() {
         .max_body_bytes(0)
         .build()
         .expect("handler");
-    assert_eq!(handler.admit_timeout, DEFAULT_ADMIT_TIMEOUT);
-    assert_eq!(handler.nonce_timeout, DEFAULT_NONCE_TIMEOUT);
+    assert_eq!(handler.admit_timeout, Some(DEFAULT_ADMIT_TIMEOUT));
+    assert_eq!(handler.nonce_timeout, Some(DEFAULT_NONCE_TIMEOUT));
     assert_eq!(handler.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
     assert!(!format!("{handler:?}").contains("final-token"));
+}
+
+#[test]
+fn builder_can_disable_external_timeouts() {
+    let unmanaged = test_builder()
+        .token("final-token")
+        .without_admit_timeout()
+        .without_nonce_timeout()
+        .build()
+        .expect("handler without external timeouts");
+    assert_eq!(unmanaged.admit_timeout, None);
+    assert_eq!(unmanaged.nonce_timeout, None);
 }

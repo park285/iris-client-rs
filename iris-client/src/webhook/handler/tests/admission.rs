@@ -340,6 +340,23 @@ async fn admission_timeout_returns_unavailable_and_releases_slot() {
         .expect("no admission in flight");
 }
 
+#[tokio::test(start_paused = true)]
+async fn disabled_external_timeouts_let_store_owned_deadlines_complete() {
+    let fixture = Fixture::with(
+        Behavior::Delayed(Duration::from_secs(60)),
+        NonceBehavior::Delayed(Duration::from_secs(5)),
+        |builder| builder.without_admit_timeout().without_nonce_timeout(),
+    );
+    assert_eq!(
+        fixture
+            .status(signed(VALID_BODY, VALID_ID, "without-timeouts"))
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(fixture.admission_count(), 1);
+    assert_eq!(fixture.counters.counts(), ACCEPTED);
+}
+
 async fn wait_for_admission(fixture: &Fixture) {
     while fixture.admissions().is_empty() {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -373,4 +390,25 @@ async fn dropped_request_releases_admission_slot() {
     tokio::time::timeout(Duration::from_secs(1), fixture.handler.close())
         .await
         .expect("close drains after drop");
+}
+
+#[tokio::test]
+async fn close_within_cancels_in_flight_nonce_check_without_timeout() {
+    let fixture = Fixture::with(Behavior::Accept, NonceBehavior::Stall, |builder| {
+        builder.without_nonce_timeout()
+    });
+    let handler = Arc::clone(&fixture.handler);
+    let request = signed(VALID_BODY, VALID_ID, "stalled-nonce");
+    let serving = tokio::spawn(async move { handler.handle(request).await });
+    while fixture.nonce_calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(fixture.handler.close_within(Duration::ZERO).await.is_err());
+    assert_eq!(
+        serving.await.expect("join"),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    tokio::time::timeout(Duration::from_secs(1), fixture.handler.close())
+        .await
+        .expect("close drains after cancelled nonce");
 }

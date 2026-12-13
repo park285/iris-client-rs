@@ -6,7 +6,7 @@ Iris API와 webhook v3 연동을 위한 Rust SDK 저장소입니다. 크레이�
 
 ```toml
 [dependencies]
-iris-client-rs = "0.3.3"
+iris-client-rs = "0.3.4"
 ```
 
 0.3.3부터 종료한 클라이언트는 새 요청을 받지 않으며 파일 크기 한도를 벗어난 미디어 요청은 전송 전에 거절합니다. 코드에서는 `iris_client`로 가져다 씁니다.
