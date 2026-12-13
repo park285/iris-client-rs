@@ -101,8 +101,8 @@ pub struct HandlerBuilder<A, N> {
     nonce_store: N,
     token: String,
     metrics: Box<dyn Metrics>,
-    admit_timeout: Duration,
-    nonce_timeout: Duration,
+    admit_timeout: Option<Duration>,
+    nonce_timeout: Option<Duration>,
     max_body_bytes: u64,
 }
 
@@ -131,13 +131,25 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
 
     #[must_use]
     pub const fn admit_timeout(mut self, timeout: Duration) -> Self {
-        self.admit_timeout = timeout;
+        self.admit_timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub const fn without_admit_timeout(mut self) -> Self {
+        self.admit_timeout = None;
         self
     }
 
     #[must_use]
     pub const fn nonce_timeout(mut self, timeout: Duration) -> Self {
-        self.nonce_timeout = timeout;
+        self.nonce_timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub const fn without_nonce_timeout(mut self) -> Self {
+        self.nonce_timeout = None;
         self
     }
 
@@ -156,12 +168,12 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
         if token.is_empty() {
             return Err(Error::invalid_input("iris: webhook token is required"));
         }
-        if self.admit_timeout.is_zero() {
+        if self.admit_timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::invalid_input(
                 "iris: webhook admit_timeout must be positive",
             ));
         }
-        if self.nonce_timeout.is_zero() {
+        if self.nonce_timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::invalid_input(
                 "iris: webhook nonce_timeout must be positive",
             ));
@@ -187,8 +199,8 @@ pub struct Handler<A, N> {
     admitter: A,
     nonce_store: N,
     metrics: Box<dyn Metrics>,
-    admit_timeout: Duration,
-    nonce_timeout: Duration,
+    admit_timeout: Option<Duration>,
+    nonce_timeout: Option<Duration>,
     max_body_bytes: u64,
     lifecycle: Lifecycle,
     diagnostics: Diagnostics,
@@ -218,11 +230,11 @@ enum NonceOutcome {
     Accept,
     Reject,
     Unavailable,
+    Closed,
 }
 
 enum Outcome<'a> {
     Accept(Slot<'a>),
-    UnsupportedMediaType,
     Reject,
     Unavailable,
     Closed,
@@ -273,8 +285,8 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             nonce_store,
             token: String::new(),
             metrics: Box::new(NoopMetrics),
-            admit_timeout: DEFAULT_ADMIT_TIMEOUT,
-            nonce_timeout: DEFAULT_NONCE_TIMEOUT,
+            admit_timeout: Some(DEFAULT_ADMIT_TIMEOUT),
+            nonce_timeout: Some(DEFAULT_NONCE_TIMEOUT),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
@@ -347,10 +359,12 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         B::Error: Into<BoxError>,
     {
         if let Some(signed) = self.authorize_headers(parts) {
+            if !is_json_request(parts) {
+                return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            }
             let body = self.read_body(body).await?;
             match self.authorize_body(parts, &signed, &body).await {
                 Outcome::Accept(slot) => return Ok((body, signed.message_id, slot)),
-                Outcome::UnsupportedMediaType => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
                 Outcome::Unavailable => return Err(StatusCode::SERVICE_UNAVAILABLE),
                 Outcome::Closed => {
                     self.metrics.observe_enqueue_failure();
@@ -396,7 +410,21 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         .all(|value| !value.is_empty());
         let fresh =
             timestamp_within_replay_window(signed.timestamp, self.replay_window, SystemTime::now());
-        (complete && fresh).then_some(signed)
+        if !complete || !fresh {
+            return None;
+        }
+        let transcript = WebhookTranscript {
+            authority: request_authority(&parts.uri, headers)?,
+            method: parts.method.as_str(),
+            target: &signed.target,
+            timestamp: signed.timestamp,
+            nonce: signed.nonce,
+            message_id: signed.message_id,
+            body_sha256: signed.body_sha256,
+        };
+        let expected = transcript.sign(&self.signer).ok()?;
+        verify_slices_are_equal(signed.signature.as_bytes(), expected.as_bytes()).ok()?;
+        Some(signed)
     }
 
     async fn read_body<B>(&self, body: B) -> Result<Bytes, StatusCode>
@@ -422,30 +450,9 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if verify_slices_are_equal(signed.body_sha256.as_bytes(), body_sha256.as_bytes()).is_err() {
             return Outcome::Reject;
         }
-        let Some(authority) = request_authority(&parts.uri, &parts.headers) else {
-            return Outcome::Reject;
-        };
-        let transcript = WebhookTranscript {
-            authority,
-            method: parts.method.as_str(),
-            target: &signed.target,
-            timestamp: signed.timestamp,
-            nonce: signed.nonce,
-            message_id: signed.message_id,
-            body_sha256: &body_sha256,
-        };
-        let Ok(expected) = transcript.sign(&self.signer) else {
-            return Outcome::Reject;
-        };
-        if verify_slices_are_equal(signed.signature.as_bytes(), expected.as_bytes()).is_err() {
-            return Outcome::Reject;
-        }
         self.diagnostics
             .v3_validated
             .fetch_add(1, Ordering::Relaxed);
-        if !is_json_request(parts) {
-            return Outcome::UnsupportedMediaType;
-        }
         let Some(slot) = self.lifecycle.enter() else {
             return Outcome::Closed;
         };
@@ -453,6 +460,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             NonceOutcome::Accept => Outcome::Accept(slot),
             NonceOutcome::Reject => Outcome::Reject,
             NonceOutcome::Unavailable => Outcome::Unavailable,
+            NonceOutcome::Closed => Outcome::Closed,
         }
     }
 
@@ -467,8 +475,18 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             key.push('\n');
             key.push_str(part);
         }
-        let check = self.nonce_store.is_duplicate(&key, self.replay_window * 2);
-        let error = match tokio::time::timeout(self.nonce_timeout, check).await {
+        let check = async {
+            let call = self.nonce_store.is_duplicate(&key, self.replay_window * 2);
+            match self.nonce_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, call).await,
+                None => Ok(call.await),
+            }
+        };
+        let outcome = tokio::select! {
+            () = self.lifecycle.cancelled() => return NonceOutcome::Closed,
+            outcome = check => outcome,
+        };
+        let error = match outcome {
             Ok(Ok(false)) => return NonceOutcome::Accept,
             Ok(Ok(true)) => return NonceOutcome::Reject,
             Ok(Err(error)) => format!("check nonce replay: {}", chain_text(&*error)),
@@ -495,10 +513,14 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
     }
 
     async fn admit(&self, message: &Message, body: &Bytes, _slot: Slot<'_>) -> Option<Admission> {
-        let admission = tokio::time::timeout(
-            self.admit_timeout,
-            self.admitter.admit_message(message, body),
-        );
+        let admission = async {
+            match self.admit_timeout {
+                Some(timeout) => {
+                    tokio::time::timeout(timeout, self.admitter.admit_message(message, body)).await
+                }
+                None => Ok(self.admitter.admit_message(message, body).await),
+            }
+        };
         tokio::select! {
             () = self.lifecycle.cancelled() => None,
             result = admission => self.admitted(result),

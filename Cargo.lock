@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "iris-client-rs"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
@@ -436,9 +436,9 @@ dependencies = [
 
 [[package]]
 name = "iris-shared-h3"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6c1acf045bdb9305c68573a2dc16cc3e910b29b235208e53f94ca738e09eae"
+checksum = "612abd195e0f559b8d86dd406d5e3e42b10cc600e881438c7b6a1ad2ff7f5866"
 dependencies = [
  "bytes",
  "h3",
@@ -454,6 +454,7 @@ dependencies = [
  "tokio",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

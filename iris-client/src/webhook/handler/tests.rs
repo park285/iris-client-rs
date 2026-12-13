@@ -136,6 +136,7 @@ enum Behavior {
     Duplicate,
     Fail,
     Block,
+    Delayed(Duration),
 }
 
 type Admitted = Arc<Mutex<Vec<(Message, Bytes)>>>;
@@ -163,6 +164,10 @@ impl MessageAdmitter for Recorder {
                 Behavior::Duplicate => Ok(Admission::AlreadyAdmitted),
                 Behavior::Fail => Err("commit failed".into()),
                 Behavior::Block => std::future::pending().await,
+                Behavior::Delayed(delay) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(Admission::Accepted)
+                }
             }
         }
     }
@@ -173,6 +178,7 @@ enum NonceBehavior {
     Memory,
     Fail,
     Stall,
+    Delayed(Duration),
 }
 
 type Nonces = Arc<Mutex<HashMap<String, Duration>>>;
@@ -193,7 +199,7 @@ impl SetOnceNonceStore for NonceStore {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let behavior = self.behavior;
         let outcome = match behavior {
-            NonceBehavior::Memory => Ok(self
+            NonceBehavior::Memory | NonceBehavior::Delayed(_) => Ok(self
                 .seen
                 .lock()
                 .expect("nonces")
@@ -202,8 +208,10 @@ impl SetOnceNonceStore for NonceStore {
             NonceBehavior::Fail | NonceBehavior::Stall => Err(BoxError::from("nonce store down")),
         };
         async move {
-            if matches!(behavior, NonceBehavior::Stall) {
-                std::future::pending::<()>().await;
+            match behavior {
+                NonceBehavior::Stall => std::future::pending::<()>().await,
+                NonceBehavior::Delayed(delay) => tokio::time::sleep(delay).await,
+                NonceBehavior::Memory | NonceBehavior::Fail => {}
             }
             outcome
         }
