@@ -1,8 +1,70 @@
+use bytes::Bytes;
+
 use super::{
-    TRAILER_MAX_BYTES, TYPED_RESPONSE_MAX_BYTES, Trailer, append_capped, parse_http_error_code,
-    truncate_error_body,
+    RESPONSE_READ_AHEAD_BYTES, ResponseBuffer, TRAILER_MAX_BYTES, TYPED_RESPONSE_MAX_BYTES,
+    Trailer, append_capped, parse_http_error_code, truncate_error_body,
 };
 use crate::error::ErrorKind;
+
+#[test]
+fn complete_json_frame_shares_the_input_even_with_an_oversized_hint() {
+    let mut buffer = ResponseBuffer::default();
+    let data = Bytes::from(String::from(" {\"msg\":\"한글\"}\n"));
+    let address = data.as_ptr();
+    let received = buffer.push(data, usize::MAX).unwrap().unwrap();
+    assert_eq!(received.value.as_ptr(), address);
+    assert_eq!(received.value, " {\"msg\":\"한글\"}");
+    assert_eq!(received.trailing, "\n");
+}
+
+#[test]
+fn a_large_hint_does_not_allocate_the_entire_response_limit_on_the_first_byte() {
+    let mut buffer = ResponseBuffer::default();
+    assert!(
+        buffer
+            .push(Bytes::from_static(b"["), usize::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert!(buffer.partial.capacity() <= RESPONSE_READ_AHEAD_BYTES);
+    let tail = Bytes::from(format!("{}]", " ".repeat(RESPONSE_READ_AHEAD_BYTES)));
+    let received = buffer.push(tail, usize::MAX).unwrap().unwrap();
+    assert_eq!(received.value.len(), RESPONSE_READ_AHEAD_BYTES + 2);
+    assert!(received.trailing.is_empty());
+}
+
+#[test]
+fn frame_splits_preserve_escapes_unicode_and_scalar_delimiters() {
+    for text in [
+        r#"{"body":["가\"}",{"x":2}]}"#,
+        r#""a\\b\"c""#,
+        "false",
+        "-9.42e3",
+    ] {
+        let data = Bytes::from(format!("{text}\n"));
+        for split in 0..text.len() {
+            let mut buffer = ResponseBuffer::default();
+            assert!(buffer.push(data.slice(..split), 0).unwrap().is_none());
+            let frame = buffer.push(data.slice(split..), 0).unwrap().unwrap();
+            assert_eq!(frame.value, text);
+            assert_eq!(frame.trailing, "\n");
+        }
+    }
+}
+
+#[test]
+fn a_delimiter_at_the_start_of_the_next_frame_is_trailing_data() {
+    let mut buffer = ResponseBuffer::default();
+    assert!(
+        buffer
+            .push(Bytes::from_static(b"123"), 0)
+            .unwrap()
+            .is_none()
+    );
+    let frame = buffer.push(Bytes::from_static(b" []"), 0).unwrap().unwrap();
+    assert_eq!(frame.value, "123");
+    assert_eq!(frame.trailing, " []");
+}
 
 #[test]
 fn appended_chunks_keep_one_byte_past_the_limit() {

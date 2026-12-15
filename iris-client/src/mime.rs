@@ -47,27 +47,22 @@ pub fn consume_token(value: &str) -> (&str, &str) {
 }
 
 pub fn parse_media_type(value: &str) -> Option<SplitMediaType<'_>> {
-    let (head, rest) = value.split_once(';').map_or((value, ""), |(head, tail)| {
-        (head, &value[head.len()..head.len() + 1 + tail.len()])
-    });
+    let (head, rest) = value.split_at(value.find(';').unwrap_or(value.len()));
     let base = head.trim();
     let (top, subtype) = base.split_once('/')?;
     (is_token(top) && is_token(subtype)).then_some((top, subtype, rest))
 }
 
+pub fn valid_mime(trimmed: &str) -> bool {
+    trimmed.len() <= MAX_MIME_BYTES
+        && trimmed
+            .split_once('/')
+            .is_some_and(|(top, subtype)| is_token(top) && is_token(subtype))
+}
+
 pub fn normalize_mime(value: &str) -> Result<String, Error> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_MIME_BYTES || trimmed.contains(';') {
-        return Err(Error::invalid_input(format!(
-            "iris: invalid media content type {value:?}"
-        )));
-    }
-    let Some((top, subtype)) = trimmed.split_once('/') else {
-        return Err(Error::invalid_input(format!(
-            "iris: invalid media content type {value:?}"
-        )));
-    };
-    if !is_token(top) || !is_token(subtype) {
+    if !valid_mime(trimmed) {
         return Err(Error::invalid_input(format!(
             "iris: invalid media content type {value:?}"
         )));

@@ -476,8 +476,8 @@ pub struct ReplyRequest<'a> {
     pub data: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub mentions: Vec<ReplyMention>,
+    #[serde(skip_serializing_if = "<[ReplyMention]>::is_empty")]
+    pub mentions: &'a [ReplyMention],
 }
 
 #[derive(Debug, Serialize)]

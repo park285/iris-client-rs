@@ -21,9 +21,9 @@ use tokio::time::Sleep;
 use super::peer::Peer;
 use crate::client::{Client, ClientBuilder};
 use crate::hmac::{
-    IRIS_BODY_SHA256, IRIS_NONCE, IRIS_SIGNATURE, IRIS_TIMESTAMP, Signer, Transcript,
-    canonical_request_target, sha256_hex,
+    IRIS_BODY_SHA256, IRIS_NONCE, IRIS_SIGNATURE, IRIS_TIMESTAMP, Signer, sha256_hex,
 };
+use crate::request_target::canonical_request_target;
 
 pub const TOKEN: &str = "synthetic-epoch-test-token";
 pub const EPOCH: &str = "000102030405060708090a0b0c0d0e0f";
@@ -102,14 +102,10 @@ impl Recorded {
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-        let canonical = Transcript {
-            method: self.method.as_str(),
-            target: &target,
-            timestamp,
-            nonce,
-            body_sha256,
-        }
-        .canonical();
+        let canonical = format!(
+            "{}\n{target}\n{timestamp}\n{nonce}\n{body_sha256}",
+            self.method.as_str().to_ascii_uppercase(),
+        );
         random_ok
             && body_sha256 == sha256_hex(&self.body)
             && Signer::new(TOKEN).sign(&canonical) == signature

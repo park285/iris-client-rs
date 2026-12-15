@@ -4,9 +4,8 @@ mod tests;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
 use bytes::Bytes;
 use http::request::Parts;
 use http::{Method, Request, StatusCode, header};
@@ -17,15 +16,9 @@ use serde::Serialize;
 use super::content_type;
 use super::lifecycle::{Lifecycle, Slot};
 use super::message::{Message, ParseFailure, WebhookRequest, build_message, parse_request};
-use super::verify::{
-    SignatureVersion, has_signature_headers, header_text, message_id_header, request_authority,
-    request_target, signature_version, timestamp_within_replay_window, unique_value,
-};
+use super::verify::{HeaderError, VerifiedHeaders, header_text};
 use crate::error::{Error, chain_text};
-use crate::hmac::{
-    IRIS_BODY_SHA256, IRIS_NONCE, IRIS_SIGNATURE, IRIS_TIMESTAMP, Signer, WebhookTranscript,
-    canonical_target, sha256_hex,
-};
+use crate::hmac::Signer;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -217,25 +210,8 @@ impl<A, N> fmt::Debug for Handler<A, N> {
     }
 }
 
-struct SignedHeaders<'a> {
-    timestamp: &'a str,
-    nonce: &'a str,
-    signature: &'a str,
-    body_sha256: &'a str,
-    target: String,
-    message_id: &'a str,
-}
-
-enum NonceOutcome {
-    Accept,
-    Reject,
-    Unavailable,
-    Closed,
-}
-
-enum Outcome<'a> {
-    Accept(Slot<'a>),
-    Reject,
+enum NonceError {
+    Duplicate,
     Unavailable,
     Closed,
 }
@@ -315,7 +291,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
     {
         self.metrics.observe_request();
         let (parts, body) = request.into_parts();
-        let (body, message_id, slot) = match self.accept_transport(&parts, body).await {
+        let (body, message_id, slot) = match self.authorize(&parts, body).await {
             Ok(accepted) => accepted,
             Err(status) => return status,
         };
@@ -334,7 +310,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         self.admission_status(admission)
     }
 
-    async fn accept_transport<'p, B>(
+    async fn authorize<'p, B>(
         &self,
         parts: &'p Parts,
         body: B,
@@ -346,85 +322,45 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if parts.method != Method::POST {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        self.authorize(parts, body).await
-    }
-
-    async fn authorize<'p, B>(
-        &self,
-        parts: &'p Parts,
-        body: B,
-    ) -> Result<(Bytes, &'p str, Slot<'_>), StatusCode>
-    where
-        B: Body,
-        B::Error: Into<BoxError>,
-    {
-        if let Some(signed) = self.authorize_headers(parts) {
-            if !is_json_request(parts) {
-                return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            }
-            let body = self.read_body(body).await?;
-            match self.authorize_body(parts, &signed, &body).await {
-                Outcome::Accept(slot) => return Ok((body, signed.message_id, slot)),
-                Outcome::Unavailable => return Err(StatusCode::SERVICE_UNAVAILABLE),
-                Outcome::Closed => {
-                    self.metrics.observe_enqueue_failure();
-                    return Err(StatusCode::SERVICE_UNAVAILABLE);
-                }
-                Outcome::Reject => {}
-            }
+        let signed = VerifiedHeaders::verify(parts, &self.signer, self.replay_window)
+            .map_err(|error| self.header_error_status(error))?;
+        if !is_json_request(parts) {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
-        self.metrics.observe_unauthorized();
-        Err(StatusCode::UNAUTHORIZED)
+        let body = self.read_body(body).await?;
+        if !signed.matches_body(&body) {
+            return Err(self.unauthorized());
+        }
+        self.diagnostics
+            .v3_validated
+            .fetch_add(1, Ordering::Relaxed);
+        let slot = self.lifecycle.enter().ok_or_else(|| self.closed())?;
+        match self.check_nonce(&signed.nonce_key()).await {
+            Ok(()) => Ok((body, signed.message_id, slot)),
+            Err(NonceError::Duplicate) => Err(self.unauthorized()),
+            Err(NonceError::Unavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(NonceError::Closed) => Err(self.closed()),
+        }
     }
 
-    fn count_version(&self, headers: &http::HeaderMap) -> bool {
-        let counter = match signature_version(headers) {
-            SignatureVersion::Accepted => return true,
-            SignatureVersion::Unknown => &self.diagnostics.unknown_rejected,
-            SignatureVersion::Malformed => &self.diagnostics.malformed_rejected,
+    fn header_error_status(&self, error: HeaderError) -> StatusCode {
+        let counter = match error {
+            HeaderError::UnknownVersion => &self.diagnostics.unknown_rejected,
+            HeaderError::MalformedVersion => &self.diagnostics.malformed_rejected,
+            HeaderError::Invalid => return self.unauthorized(),
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        false
+        self.unauthorized()
     }
 
-    fn authorize_headers<'p>(&self, parts: &'p Parts) -> Option<SignedHeaders<'p>> {
-        if !has_signature_headers(&parts.headers) || !self.count_version(&parts.headers) {
-            return None;
-        }
-        let headers = &parts.headers;
-        let signed = SignedHeaders {
-            timestamp: unique_value(headers, &IRIS_TIMESTAMP),
-            nonce: unique_value(headers, &IRIS_NONCE),
-            signature: unique_value(headers, &IRIS_SIGNATURE),
-            body_sha256: unique_value(headers, &IRIS_BODY_SHA256),
-            target: canonical_target(request_target(&parts.uri)).ok()?,
-            message_id: message_id_header(headers)?,
-        };
-        let complete = [
-            signed.timestamp,
-            signed.nonce,
-            signed.signature,
-            signed.body_sha256,
-        ]
-        .into_iter()
-        .all(|value| !value.is_empty());
-        let fresh =
-            timestamp_within_replay_window(signed.timestamp, self.replay_window, SystemTime::now());
-        if !complete || !fresh {
-            return None;
-        }
-        let transcript = WebhookTranscript {
-            authority: request_authority(&parts.uri, headers)?,
-            method: parts.method.as_str(),
-            target: &signed.target,
-            timestamp: signed.timestamp,
-            nonce: signed.nonce,
-            message_id: signed.message_id,
-            body_sha256: signed.body_sha256,
-        };
-        let expected = transcript.sign(&self.signer).ok()?;
-        verify_slices_are_equal(signed.signature.as_bytes(), expected.as_bytes()).ok()?;
-        Some(signed)
+    fn unauthorized(&self) -> StatusCode {
+        self.metrics.observe_unauthorized();
+        StatusCode::UNAUTHORIZED
+    }
+
+    fn closed(&self) -> StatusCode {
+        self.metrics.observe_enqueue_failure();
+        StatusCode::SERVICE_UNAVAILABLE
     }
 
     async fn read_body<B>(&self, body: B) -> Result<Bytes, StatusCode>
@@ -440,55 +376,21 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             })
     }
 
-    async fn authorize_body(
-        &self,
-        parts: &Parts,
-        signed: &SignedHeaders<'_>,
-        body: &[u8],
-    ) -> Outcome<'_> {
-        let body_sha256 = sha256_hex(body);
-        if verify_slices_are_equal(signed.body_sha256.as_bytes(), body_sha256.as_bytes()).is_err() {
-            return Outcome::Reject;
-        }
-        self.diagnostics
-            .v3_validated
-            .fetch_add(1, Ordering::Relaxed);
-        let Some(slot) = self.lifecycle.enter() else {
-            return Outcome::Closed;
-        };
-        match self.check_nonce(parts.method.as_str(), signed).await {
-            NonceOutcome::Accept => Outcome::Accept(slot),
-            NonceOutcome::Reject => Outcome::Reject,
-            NonceOutcome::Unavailable => Outcome::Unavailable,
-            NonceOutcome::Closed => Outcome::Closed,
-        }
-    }
-
-    async fn check_nonce(&self, method: &str, signed: &SignedHeaders<'_>) -> NonceOutcome {
-        let parts = [signed.target.as_str(), signed.timestamp, signed.nonce];
-        let mut key = String::with_capacity(
-            method.len() + parts.iter().map(|part| part.len() + 1).sum::<usize>(),
-        );
-        key.push_str(method);
-        key.make_ascii_uppercase();
-        for part in parts {
-            key.push('\n');
-            key.push_str(part);
-        }
+    async fn check_nonce(&self, key: &str) -> Result<(), NonceError> {
         let check = async {
-            let call = self.nonce_store.is_duplicate(&key, self.replay_window * 2);
+            let call = self.nonce_store.is_duplicate(key, self.replay_window * 2);
             match self.nonce_timeout {
                 Some(timeout) => tokio::time::timeout(timeout, call).await,
                 None => Ok(call.await),
             }
         };
         let outcome = tokio::select! {
-            () = self.lifecycle.cancelled() => return NonceOutcome::Closed,
+            () = self.lifecycle.cancelled() => return Err(NonceError::Closed),
             outcome = check => outcome,
         };
         let error = match outcome {
-            Ok(Ok(false)) => return NonceOutcome::Accept,
-            Ok(Ok(true)) => return NonceOutcome::Reject,
+            Ok(Ok(false)) => return Ok(()),
+            Ok(Ok(true)) => return Err(NonceError::Duplicate),
             Ok(Err(error)) => format!("check nonce replay: {}", chain_text(&*error)),
             Err(_) => "check nonce replay: deadline exceeded".to_owned(),
         };
@@ -496,7 +398,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             error,
             "webhook hmac nonce check failed; the request is rejected with 503 so the sender retransmits instead of dropping it"
         );
-        NonceOutcome::Unavailable
+        Err(NonceError::Unavailable)
     }
 
     fn decode(&self, body: &[u8]) -> Result<WebhookRequest, StatusCode> {

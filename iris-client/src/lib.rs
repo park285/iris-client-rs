@@ -9,6 +9,7 @@ mod mime;
 mod multipart;
 mod redact;
 mod reply;
+mod request_target;
 mod transport;
 mod types;
 pub mod webhook;

@@ -13,14 +13,14 @@ Init ==
     /\ closed = FALSE /\ skipped = FALSE /\ evicted = FALSE /\ afterClose = FALSE
     /\ server = 1 /\ cache = InitialCache /\ clock = 0
     /\ calls = [i \in Calls |-> [phase |-> "lookup", epoch |-> 0, sent |-> 0,
-                                  allowed |-> TRUE, request |-> Original(i)]]
+                                  allowed |-> TRUE, permissionAt |-> 0, request |-> Original(i)]]
     /\ lostNew = FALSE /\ keptOld = FALSE /\ redundant = FALSE
 
 Lookup(i) ==
     /\ calls[i].phase = "lookup" /\ ~closed
     /\ clock < calls[i].request.deadline
     /\ calls' = [calls EXCEPT ![i].phase = IF cache = 0 THEN "waiting" ELSE "signed",
-                              ![i].epoch = cache]
+                              ![i].epoch = cache, ![i].permissionAt = clock]
     /\ UNCHANGED <<closed, server, cache, clock, observations>>
 
 Acquire(i) ==
@@ -30,7 +30,8 @@ Acquire(i) ==
        /\ Loading = {} \/ Mutation = "NoLoadLock"
        /\ clock < calls[i].request.deadline
        /\ calls' = [calls EXCEPT ![i].phase = IF fetch THEN "loading" ELSE "signed",
-                                 ![i].epoch = IF fetch THEN server ELSE cache]
+                                 ![i].epoch = IF fetch THEN server ELSE cache,
+                                 ![i].permissionAt = clock]
        /\ redundant' = (fetch /\ cache # 0)
        /\ afterClose' = (closed /\ fetch)
        /\ UNCHANGED <<closed, server, cache, clock, lostNew, keptOld, skipped, evicted>>
@@ -44,7 +45,8 @@ Store(i) ==
 Authorize(i) ==
     /\ calls[i].phase = "signed"
     /\ ~closed \/ (calls[i].sent = 1 /\ Mutation = "RetryAfterClose")
-    /\ calls' = [calls EXCEPT ![i].phase = "authorized"]
+    /\ clock < calls[i].request.deadline
+    /\ calls' = [calls EXCEPT ![i].phase = "authorized", ![i].permissionAt = clock]
     /\ afterClose' = closed
     /\ UNCHANGED <<closed, server, cache, clock, lostNew, keptOld, redundant, skipped, evicted>>
 
@@ -98,6 +100,7 @@ MismatchEvictsUsedEpoch == ~keptOld
 RefreshNeedsMismatch == \A i \in Calls : calls[i].allowed
 AtMostOneRefresh == \A i \in Calls : calls[i].sent <= 2
 SameRequestAndDeadline == \A i \in Calls : calls[i].request = Original(i)
+PermissionBeforeDeadline == \A i \in Calls : calls[i].permissionAt < calls[i].request.deadline
 ReuseLoadedEpoch == ~redundant
 FirstMismatchRequestsRefresh == ~skipped
 TerminalKeepsCache == ~evicted

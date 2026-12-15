@@ -1,21 +1,15 @@
-#[cfg(test)]
-mod tests;
-
-use std::net::IpAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::time::Duration;
 
-use http::header::CONTENT_LENGTH;
-use http::{HeaderValue, Uri};
 use http_body::{Body as _, SizeHint};
 use iris_h3::{Client, ClientOptions, Kind, QuicSettings, RecvBody, TrustAnchors};
 use tokio::time::Instant;
 
-use super::{Body, Chunks, DialGuard, FramePoll, Incoming, Outgoing, transport_failure};
-use crate::endpoint::BaseEndpoint;
+use super::{Body, DialGuard, FramePoll, Incoming, Outgoing, transport_failure};
+use crate::endpoint::{BaseEndpoint, join_host_port};
 use crate::error::{Error, ErrorKind};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,14 +43,6 @@ impl Stream {
 fn load_trust_anchors(ca_file: Option<&Path>) -> Result<TrustAnchors, Error> {
     let ca_file = ca_file.ok_or_else(|| Error::from_kind(ErrorKind::MissingH3CaCertFile))?;
     iris_h3::load_trust_anchors(ca_file).map_err(|error| Error::caused("iris", error))
-}
-
-pub fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
 }
 
 const fn port_of(base: &BaseEndpoint) -> u16 {
@@ -106,10 +92,10 @@ impl H3Transport {
     pub(crate) async fn send(
         &self,
         base: &BaseEndpoint,
-        request: &Outgoing,
+        request: Outgoing<'_>,
         deadline: Instant,
     ) -> Result<Incoming, Error> {
-        let message = message(base, request)?;
+        let message = request.into_message(base.as_str())?;
         let response = tokio::time::timeout_at(deadline, self.client.send(message))
             .await
             .map_err(|_| Error::from_kind(ErrorKind::DeadlineExceeded))?
@@ -124,31 +110,4 @@ impl H3Transport {
     pub(crate) async fn close(&self) {
         self.client.close().await;
     }
-}
-
-fn message(base: &BaseEndpoint, request: &Outgoing) -> Result<http::Request<Chunks>, Error> {
-    let uri: Uri = format!("{}{}", base.as_str(), request.target)
-        .parse()
-        .map_err(|error| Error::caused("build iris request", error))?;
-    let mut message = http::Request::new(Chunks::from_outgoing(request));
-    *message.method_mut() = request.method.clone();
-    *message.uri_mut() = uri;
-    *message.headers_mut() = request.headers.clone();
-    if !request.body.is_empty() {
-        message
-            .headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from(request.body_length()));
-    }
-    Ok(message)
-}
-
-pub fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.to_canonical().is_loopback())
 }

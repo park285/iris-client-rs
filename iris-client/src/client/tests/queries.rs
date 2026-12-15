@@ -6,7 +6,7 @@ use http::header::CONTENT_TYPE;
 
 use super::support::{Reply, Server, constant, serve_protected, success_for};
 use crate::client::RoomEventsQuery;
-use crate::error::chain_text;
+use crate::error::{ErrorKind, chain_text};
 use crate::types::{MediaChunkRequest, MediaKind, ReplyState};
 
 async fn echoing(body: &'static str) -> Server {
@@ -109,6 +109,34 @@ async fn room_events_query_is_sorted_and_omits_unset_filters() {
             "/rooms/42/events?after=3&eventType=member_nickname_updated&limit=10&order=desc&userId=7",
         ]
     );
+}
+
+#[tokio::test]
+async fn status_ids_allow_short_segments_but_refuse_ambiguous_paths_before_dispatch() {
+    let server = echoing(r#"{"requestId":"a","state":"queued","updatedAtEpochMs":1}"#).await;
+    let client = server.client();
+    for id in [
+        "",
+        " ",
+        ".",
+        " .. ",
+        "a/b",
+        "a?b",
+        "a#b",
+        "%61",
+        "한",
+        &"a".repeat(161),
+    ] {
+        let error = client.get_reply_status(id).await.expect_err("invalid path");
+        assert!(
+            matches!(error.kind(), ErrorKind::InvalidInput(_)),
+            "{id:?}: {error}"
+        );
+    }
+    assert_eq!((server.discoveries(), server.attempts()), (0, 0));
+    let status = client.get_reply_status("  a  ").await.expect("status");
+    assert_eq!(status.request_id, "a");
+    assert_eq!((server.discoveries(), server.attempts()), (1, 1));
 }
 
 #[tokio::test]

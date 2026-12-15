@@ -1,10 +1,12 @@
 mod epoch;
 mod exchange;
+mod request;
 mod retry_after;
 mod send;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
@@ -12,17 +14,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::Method;
-use serde::Serialize;
 use tokio::time::Instant;
 
 use self::epoch::Epoch;
-use self::exchange::Prepared;
+use self::request::Call;
 use crate::endpoint::{self, BaseEndpoint};
 use crate::error::{Error, ErrorKind, TransportError, redacted_url};
-use crate::hmac::{Signer, encode_query_component, sha256_hex};
+use crate::hmac::Signer;
 use crate::media;
+use crate::request_target::Query;
 use crate::transport::{
     Body, DialGuard, H3Settings, H3Transport, Http1Transport, Outgoing, Transport,
 };
@@ -47,7 +48,6 @@ const PING_DRAIN_MAX_BYTES: usize = 4 << 10;
 const CLIENT_REQUEST_ID_MIN: usize = 8;
 const CLIENT_REQUEST_ID_MAX: usize = 160;
 const PATH_SEGMENT_MAX: usize = 160;
-const CONTENT_TYPE_JSON: &str = "application/json";
 const MIME_IMAGE_PNG: &str = "image/png";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -215,7 +215,7 @@ impl ClientBuilder {
     fn select_transport(&self, base: &BaseEndpoint) -> Result<Transport, Error> {
         match self.transport {
             TransportKind::Http1 => {
-                if !crate::transport::is_loopback_host(base.hostname()) {
+                if !endpoint::is_loopback_host(base.hostname()) {
                     return Err(Error::from_kind(ErrorKind::Http1ProbeOnly));
                 }
                 if base.scheme() != "http" {
@@ -290,12 +290,14 @@ impl fmt::Debug for Client {
     }
 }
 
+const fn request_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+}
+
 pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
     let id = id.trim();
     let valid = (CLIENT_REQUEST_ID_MIN..=CLIENT_REQUEST_ID_MAX).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
+        && id.bytes().all(request_id_byte);
     if valid {
         return Ok(());
     }
@@ -304,7 +306,7 @@ pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
     ))
 }
 
-fn safe_path_segment(label: &str, value: &str) -> Result<String, Error> {
+fn safe_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Error> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(Error::invalid_input(format!(
@@ -321,45 +323,12 @@ fn safe_path_segment(label: &str, value: &str) -> Result<String, Error> {
             "iris: {label} must not be a dot segment"
         )));
     }
-    if !trimmed
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-    {
+    if !trimmed.bytes().all(request_id_byte) {
         return Err(Error::invalid_input(format!(
             "iris: {label} must use only [A-Za-z0-9._:-]"
         )));
     }
-    Ok(trimmed.to_owned())
-}
-
-pub fn canonical_query(path: &str, params: &[(&str, String)]) -> String {
-    let mut pairs: Vec<String> = params
-        .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                encode_query_component(key),
-                encode_query_component(value)
-            )
-        })
-        .collect();
-    if pairs.is_empty() {
-        return path.to_owned();
-    }
-    pairs.sort();
-    format!("{path}?{}", pairs.join("&"))
-}
-
-fn json_prepared(path: &str, body: &impl Serialize) -> Result<Prepared, Error> {
-    let payload = serde_json::to_vec(body)
-        .map_err(|error| Error::caused(format!("post {path}: encode request body"), error))?;
-    Ok(Prepared {
-        method: Method::POST,
-        path: path.to_owned(),
-        body_sha256: sha256_hex(&payload),
-        body: vec![Bytes::from(payload)],
-        content_type: Some(CONTENT_TYPE_JSON.to_owned()),
-    })
+    Ok(trimmed)
 }
 
 impl Client {
@@ -407,7 +376,7 @@ impl Client {
             .map_err(|error| error.context("get reply status"))?;
         let path = format!("{PATH_REPLY_STATUS}/{segment}");
         let snapshot: ReplyStatusSnapshot = self.inner.get(&path).await?;
-        if snapshot.request_id != request_id.trim() {
+        if snapshot.request_id != segment {
             return Err(Error::transport(TransportError::new(
                 "get reply status",
                 &path,
@@ -423,9 +392,9 @@ impl Client {
         request: &QueryMemberStatsRequest,
     ) -> Result<StatsResponse, Error> {
         self.inner.check_open()?;
-        let prepared = json_prepared(PATH_QUERY_MEMBER_STATS, request)?;
+        let call = Call::json(PATH_QUERY_MEMBER_STATS, request, true)?;
         self.inner
-            .post_reply(&prepared, true)
+            .request_typed(&call)
             .await
             .map_err(|error| error.context("query member stats"))
     }
@@ -435,9 +404,9 @@ impl Client {
         request: &QueryRecentMessagesRequest,
     ) -> Result<RecentMessagesResponse, Error> {
         self.inner.check_open()?;
-        let prepared = json_prepared(PATH_QUERY_RECENT_MESSAGES, request)?;
+        let call = Call::json(PATH_QUERY_RECENT_MESSAGES, request, true)?;
         self.inner
-            .post_reply(&prepared, true)
+            .request_typed(&call)
             .await
             .map_err(|error| error.context("query recent messages"))
     }
@@ -457,8 +426,9 @@ impl Client {
         chat_id: i64,
         profile_user_id: i64,
     ) -> Result<MemberListResponse, Error> {
-        let params = [("profileUserId", profile_user_id.to_string())];
-        let path = canonical_query(&format!("{PATH_ROOMS}/{chat_id}/members"), &params);
+        let mut params = Query::default();
+        params.push("profileUserId", profile_user_id.to_string());
+        let path = params.append_to(format!("{PATH_ROOMS}/{chat_id}/members"));
         self.inner.get(&path).await
     }
 
@@ -466,26 +436,26 @@ impl Client {
         &self,
         query: &RoomEventsQuery,
     ) -> Result<Vec<RoomEventRecord>, Error> {
-        let mut params = Vec::new();
+        let mut params = Query::default();
         if let Some(limit) = query.limit {
-            params.push(("limit", limit.to_string()));
+            params.push("limit", limit.to_string());
         }
         if let Some(after) = query.after {
-            params.push(("after", after.to_string()));
+            params.push("after", after.to_string());
         }
         if let Some(before) = query.before {
-            params.push(("before", before.to_string()));
+            params.push("before", before.to_string());
         }
         if let Some(event_type) = &query.event_type {
-            params.push(("eventType", event_type.clone()));
+            params.push("eventType", event_type.as_str());
         }
         if let Some(user_id) = query.user_id {
-            params.push(("userId", user_id.to_string()));
+            params.push("userId", user_id.to_string());
         }
         if query.descending {
-            params.push(("order", "desc".to_owned()));
+            params.push("order", "desc");
         }
-        let path = canonical_query(&format!("{PATH_ROOMS}/{}/events", query.chat_id), &params);
+        let path = params.append_to(format!("{PATH_ROOMS}/{}/events", query.chat_id));
         self.inner.get(&path).await
     }
 
@@ -495,17 +465,13 @@ impl Client {
         name: &str,
         limit: Option<NonZeroU32>,
     ) -> Result<NicknameHistorySearchResponse, Error> {
-        let mut params = vec![
-            ("match", "exact".to_owned()),
-            ("name", name.trim().to_owned()),
-        ];
+        let mut params = Query::default();
+        params.push("match", "exact");
+        params.push("name", name.trim());
         if let Some(limit) = limit {
-            params.push(("limit", limit.to_string()));
+            params.push("limit", limit.to_string());
         }
-        let path = canonical_query(
-            &format!("{PATH_ROOMS}/{chat_id}/nickname-history/search"),
-            &params,
-        );
+        let path = params.append_to(format!("{PATH_ROOMS}/{chat_id}/nickname-history/search"));
         self.inner.get(&path).await
     }
 
@@ -514,12 +480,12 @@ impl Client {
         request: &MediaChunkRequest,
     ) -> Result<MediaChunkResponse, Error> {
         self.inner.check_open()?;
-        let normalized = media::normalize_request(request)
+        let normalized = media::normalize_request(Cow::Borrowed(request))
             .map_err(|error| error.context("validate media chunk request"))?;
-        let prepared = json_prepared(media::PATH_MEDIA_CHUNK, &normalized)?;
+        let call = Call::json(media::PATH_MEDIA_CHUNK, normalized.as_ref(), true)?;
         let response: MediaChunkResponse = self
             .inner
-            .post_strict(&prepared)
+            .request_strict(&call)
             .await
             .map_err(|error| error.context("fetch iris media chunk"))?;
         media::validate_response(&response, &normalized)
@@ -534,25 +500,19 @@ impl Client {
         inner
             .check_probe_route(&Method::GET, PATH_READY)
             .map_err(|error| error.context("ping"))?;
-        let request = Outgoing {
-            method: Method::GET,
-            target: PATH_READY.to_owned(),
-            headers: http::HeaderMap::new(),
-            body: Vec::new(),
-        };
-        let incoming = exchange::bounded(
-            deadline,
-            inner.transport.send(&inner.base, &request, deadline),
-        )
-        .await
-        .map_err(|cause| {
-            Error::transport(TransportError::new(
-                "ping",
-                &format!("{}{PATH_READY}", inner.base.as_str()),
-                true,
-                Some(cause),
-            ))
-        })?;
+        let request = Outgoing::get(PATH_READY);
+        let incoming = inner
+            .transport
+            .send(&inner.base, request, deadline)
+            .await
+            .map_err(|cause| {
+                Error::transport(TransportError::new(
+                    "ping",
+                    &format!("{}{PATH_READY}", inner.base.as_str()),
+                    true,
+                    Some(cause),
+                ))
+            })?;
         if incoming.status != 200 {
             let failure = exchange::read_error_response(PATH_READY, incoming, deadline).await;
             return Err(Error::http(failure).context("ping"));

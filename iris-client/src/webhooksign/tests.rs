@@ -4,7 +4,7 @@ use http::{HeaderValue, Method, Request, header};
 use super::{sign_request, sign_with};
 use crate::hmac::{
     IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION,
-    IRIS_TIMESTAMP, Signer, WebhookTranscript, canonical_target, sha256_hex,
+    IRIS_TIMESTAMP, Signer, sha256_hex,
 };
 
 const BODY: &str = r#"{"messageId":"kakao-log-g7-123456-default","text":"hello","room":"room-1","userId":"user-1"}"#;
@@ -99,18 +99,10 @@ fn sign_request_signs_canonical_target_with_fresh_nonce() {
         "{timestamp}"
     );
     assert_eq!(nonce.len(), 32);
-    let target = canonical_target("/webhook/iris?z=last&a=first").expect("target");
-    let canonical = WebhookTranscript {
-        authority: "iris.example",
-        method: "POST",
-        target: &target,
-        timestamp,
-        nonce,
-        message_id: "message-123",
-        body_sha256: &sha256_hex(body.as_bytes()),
-    }
-    .canonical()
-    .expect("canonical");
+    let canonical = format!(
+        "v3\niris.example\nPOST\n/webhook/iris?a=first&z=last\n{timestamp}\n{nonce}\nmessage-123\n{}",
+        sha256_hex(body.as_bytes()),
+    );
     assert_eq!(
         header(&signed, &IRIS_SIGNATURE),
         Signer::new("webhook-secret").sign(&canonical)

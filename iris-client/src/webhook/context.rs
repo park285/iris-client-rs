@@ -3,7 +3,7 @@ mod tests;
 
 use serde::Deserialize;
 
-use super::message::{EventPayload, Message};
+use super::message::{EventPayload, Message, trimmed};
 use crate::json::{self, nullable};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,9 +47,9 @@ impl MessageContext {
             room_id: message.room.trim().to_owned(),
             message_type: message.json.message_type.trim().to_owned(),
             event_payload: message.json.event_payload.clone(),
-            event_type: header.event_type.trim().to_owned(),
-            event_kind: header.kind.trim().to_owned(),
-            event_status: header.status.trim().to_owned(),
+            event_type: trimmed(header.event_type),
+            event_kind: trimmed(header.kind),
+            event_status: trimmed(header.status),
             event_schema_version: header.schema_version,
         }
     }

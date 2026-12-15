@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -11,8 +12,9 @@ use crate::error::Error;
 use crate::hmac::{
     self, HEADER_IRIS_MESSAGE_ID, IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE,
     IRIS_SIGNATURE_VERSION, IRIS_TIMESTAMP, MAX_MESSAGE_ID_BYTES, SIGNATURE_VERSION_V3, Signer,
-    WebhookTranscript, canonical_target, hex, normalize_message_id, sha256_hex,
+    WebhookTranscript, hex, normalize_message_id, sha256_hex,
 };
+use crate::request_target::canonical_target;
 
 pub fn sign_request<B: AsRef<[u8]>>(request: &mut Request<B>, secret: &str) -> Result<(), Error> {
     let timestamp = SystemTime::now()
@@ -31,7 +33,7 @@ fn header_text(value: &HeaderValue) -> Option<&str> {
     std::str::from_utf8(value.as_bytes()).ok()
 }
 
-fn signing_message_id(headers: &HeaderMap) -> Result<String, Error> {
+fn signing_message_id(headers: &HeaderMap) -> Result<&str, Error> {
     let mut values = headers.get_all(&IRIS_MESSAGE_ID).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return Err(Error::message(format!(
@@ -48,7 +50,7 @@ fn signing_message_id(headers: &HeaderMap) -> Result<String, Error> {
             "webhooksign: {HEADER_IRIS_MESSAGE_ID} header is blank"
         )));
     }
-    Ok(message_id.to_owned())
+    Ok(message_id)
 }
 
 fn signing_authority<B>(request: &Request<B>) -> Result<&str, Error> {
@@ -84,7 +86,7 @@ fn header_value(value: &str) -> Result<HeaderValue, Error> {
         .map_err(|_| Error::message("webhooksign: signed header value is not a valid HTTP header"))
 }
 
-fn signing_target(uri: &http::Uri) -> Result<String, Error> {
+fn signing_target(uri: &http::Uri) -> Result<Cow<'_, str>, Error> {
     canonical_target(uri.path_and_query().map_or("/", |target| target.as_str()))
         .map_err(|error| Error::caused("webhooksign: canonicalize request target", error))
 }
@@ -121,7 +123,7 @@ pub(crate) fn sign_with<B: AsRef<[u8]>>(
         target: &target,
         timestamp,
         nonce,
-        message_id: &message_id,
+        message_id,
         body_sha256: &body_sha256,
     }
     .sign(&Signer::new(secret))
@@ -132,7 +134,7 @@ pub(crate) fn sign_with<B: AsRef<[u8]>>(
         (IRIS_NONCE, header_value(nonce)?),
         (IRIS_BODY_SHA256, header_value(&body_sha256)?),
         (IRIS_SIGNATURE, header_value(&signature)?),
-        (IRIS_MESSAGE_ID, header_value(&message_id)?),
+        (IRIS_MESSAGE_ID, header_value(message_id)?),
     ];
     let headers = request.headers_mut();
     for (name, value) in values {

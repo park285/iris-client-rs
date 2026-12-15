@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::media::{self, MediaRequestFields};
+use crate::media;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[non_exhaustive]
@@ -210,18 +211,19 @@ impl MediaChunkRequestBuilder {
         let kind = self
             .kind
             .ok_or_else(|| Error::invalid_input("type is required"))?;
-        media::build_validated(&MediaRequestFields {
-            message_id: &self.message_id,
+        media::normalize_request(Cow::Owned(MediaChunkRequest {
+            message_id: self.message_id,
             source_generation_id: self.source_generation_id,
             raw_source_log_id: self.raw_source_log_id,
             source_log_id: self.source_log_id,
-            chat_id: &self.chat_id,
-            chat_log_id: &self.chat_log_id,
+            chat_id: self.chat_id,
+            chat_log_id: self.chat_log_id,
             kind,
             media_index: self.media_index,
             offset: self.offset,
             length: self.length,
-        })
+        }))
+        .map(Cow::into_owned)
     }
 }
 

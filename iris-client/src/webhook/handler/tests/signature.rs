@@ -122,6 +122,27 @@ fn signature_version_diagnostics_serialize_in_camel_case() {
 }
 
 #[tokio::test]
+async fn reordered_query_uses_the_same_canonical_nonce_key() {
+    let fixture = Fixture::new();
+    let timestamp = now_ms().to_string();
+    for (query, status) in [
+        ("z=%2b&b=2&b=1", StatusCode::OK),
+        ("b=1&b=2&z=+", StatusCode::UNAUTHORIZED),
+    ] {
+        let mut request = client_request(VALID_BODY, VALID_ID);
+        *request.uri_mut() = format!("http://bot.test/webhook/iris?{query}")
+            .parse()
+            .expect("uri");
+        sign_with(&mut request, TOKEN, &timestamp, "same").expect("sign");
+        assert_eq!(fixture.status(server_request(request)).await, status);
+    }
+    let nonces = fixture.nonces.lock().expect("nonces");
+    assert_eq!(nonces.len(), 1);
+    let key = format!("POST\n/webhook/iris?b=1&b=2&z=%2B\n{timestamp}\nsame");
+    assert!(nonces.contains_key(&key));
+}
+
+#[tokio::test]
 async fn replay_window_and_nonce_reuse_reject() {
     let mut fixture = Fixture::new();
     fixture.handler_mut().replay_window = Duration::from_mins(1);

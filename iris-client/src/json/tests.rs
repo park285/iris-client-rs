@@ -110,11 +110,7 @@ fn decode_is_case_sensitive_and_ignores_unknown_members() {
 
 fn scan(chunks: &[&[u8]]) -> Option<usize> {
     let mut scanner = ValueScanner::default();
-    let mut buffer = Vec::new();
-    chunks.iter().find_map(|chunk| {
-        buffer.extend_from_slice(chunk);
-        scanner.feed(&buffer)
-    })
+    chunks.iter().find_map(|chunk| scanner.feed(chunk))
 }
 
 #[test]
@@ -125,4 +121,36 @@ fn value_scanner_finds_the_end_of_the_first_value() {
     assert_eq!(scan(&[b"12345 "]), Some(5));
     assert_eq!(scan(&[b"true"]), None);
     assert_eq!(scan(&[b"{\"open\":"]), None);
+}
+
+#[test]
+fn value_scanner_counts_text_only_frames_and_split_escapes() {
+    let content = r#"한글😃\"\\\n[]{}\ud834\udd1e"#.repeat(17);
+    for value in [
+        format!(r#""{content}""#),
+        format!(r#"{{"a":["{content}"]}}"#),
+    ] {
+        let input = format!("  {value}\n{{}}");
+        let expected = Some(2 + value.len());
+        for width in 1..=64 {
+            let mut scanner = ValueScanner::default();
+            let end = input.as_bytes().chunks(width).find_map(|chunk| {
+                assert_eq!(scanner.feed(&[]), None);
+                scanner.feed(chunk)
+            });
+            assert_eq!(end, expected, "width {width}");
+        }
+    }
+}
+
+#[test]
+fn value_scanner_leaves_string_validation_to_the_decoder() {
+    for input in [
+        b"\"invalid\tstring\"".as_slice(),
+        b"\"invalid\\qescape\"",
+        b"\"invalid\xffutf8\"",
+    ] {
+        assert_eq!(scan(&[input]), Some(input.len()));
+        assert!(decode::<String>(input).is_err());
+    }
 }

@@ -1,13 +1,12 @@
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
-use http::Method;
 
-use super::exchange::Prepared;
-use super::{Client, MIME_IMAGE_PNG, PATH_REPLY, json_prepared, validate_client_request_id};
+use super::request::Call;
+use super::{Client, MIME_IMAGE_PNG, PATH_REPLY, validate_client_request_id};
 use crate::error::Error;
 use crate::hmac::{hex, sha256_hex};
 use crate::mime::MediaContentType;
-use crate::multipart::{self, Envelope};
+use crate::multipart;
 use crate::types::{
     FileOptions, ImageOptions, MediaMetadata, PartSpec, ReplyAcceptedResponse, ReplyFile,
     ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, TextOptions,
@@ -142,16 +141,6 @@ fn boundary() -> Result<String, Error> {
         .fill(&mut random)
         .map_err(|_| Error::message("iris: secure random source failed"))?;
     Ok(hex(&random))
-}
-
-fn envelope_prepared(envelope: Envelope) -> Prepared {
-    Prepared {
-        method: Method::POST,
-        path: PATH_REPLY.to_owned(),
-        body: envelope.chunks,
-        body_sha256: envelope.body_sha256,
-        content_type: Some(envelope.content_type),
-    }
 }
 
 fn image_manifest<'a>(images: &[Bytes], content_types: &[&'a str]) -> Vec<PartSpec<'a>> {
@@ -338,12 +327,10 @@ impl Client {
             room: reply.room,
             data: reply.data,
             thread_id: checked.thread_id,
-            mentions: reply.mentions.to_vec(),
+            mentions: reply.mentions,
         };
-        let prepared = json_prepared(PATH_REPLY, &request)?;
-        self.inner
-            .post_reply(&prepared, checked.client_request_id.is_some())
-            .await
+        let call = Call::json(PATH_REPLY, &request, checked.client_request_id.is_some())?;
+        self.inner.request_typed(&call).await
     }
 
     async fn send_images(
@@ -391,12 +378,8 @@ impl Client {
             batch.content_types,
         )
         .map_err(|error| error.context("validate multipart envelope"))?;
-        self.inner
-            .post_reply(
-                &envelope_prepared(envelope),
-                checked.client_request_id.is_some(),
-            )
-            .await
+        let call = Call::upload(envelope, checked.client_request_id.is_some());
+        self.inner.request_typed(&call).await
     }
 
     async fn send_reply_file(
@@ -426,11 +409,7 @@ impl Client {
             multipart::file_envelope(&boundary()?, &metadata, file).map_err(|error| {
                 error.context(format!("post {PATH_REPLY}: create multipart body factory"))
             })?;
-        self.inner
-            .post_reply(
-                &envelope_prepared(envelope),
-                checked.client_request_id.is_some(),
-            )
-            .await
+        let call = Call::upload(envelope, checked.client_request_id.is_some());
+        self.inner.request_typed(&call).await
     }
 }

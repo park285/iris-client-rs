@@ -78,13 +78,18 @@ pub struct ValueScanner {
 
 impl ValueScanner {
     pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
-        while let Some(&byte) = bytes.get(self.position) {
-            self.position += 1;
-            if let Some(end) = self.step(byte) {
+        let frame_end = self.position + bytes.len();
+        let mut remaining = bytes.iter().copied();
+        loop {
+            let next = match self.mode {
+                Mode::Text => remaining.find(|&byte| matches!(byte, b'"' | b'\\')),
+                _ => remaining.next(),
+            };
+            self.position = frame_end - remaining.len();
+            if let Some(end) = self.step(next?) {
                 return Some(end);
             }
         }
-        None
     }
 
     fn step(&mut self, byte: u8) -> Option<usize> {
