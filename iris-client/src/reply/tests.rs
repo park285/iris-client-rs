@@ -72,6 +72,30 @@ fn reissued_ids_reject_out_of_range_generations() {
 }
 
 #[test]
+fn client_request_id_alphabet_matches_the_reissue_contract() {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-";
+    for byte in 0_u8..=127 {
+        let candidate = format!("test-{}-id", char::from(byte));
+        let allowed = alphabet.contains(&byte);
+        assert_eq!(
+            crate::validate_client_request_id(&candidate).is_ok(),
+            allowed,
+            "{byte}"
+        );
+        assert_eq!(
+            reissued_client_request_id(&candidate, 1).is_ok(),
+            allowed,
+            "{byte}"
+        );
+    }
+    for (length, accepted) in [(7, false), (8, true), (160, true), (161, false)] {
+        let id = format!("　{}　", "a".repeat(length));
+        assert_eq!(crate::validate_client_request_id(&id).is_ok(), accepted);
+    }
+    assert!(crate::validate_client_request_id("example-한").is_err());
+}
+
+#[test]
 fn reissued_ids_reject_invalid_bases() {
     assert!(matches!(
         reissued_client_request_id(" ", 1),

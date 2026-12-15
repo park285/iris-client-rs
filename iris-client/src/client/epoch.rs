@@ -1,17 +1,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use http::{HeaderMap, Method};
+use http::Method;
 use httputil::ReadError;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use super::exchange::{
-    bounded, read_capped, read_error_body_capped, retry_after_of, truncate_error_body,
-};
+use super::exchange::{read_capped, read_error_body_capped, retry_after_of, truncate_error_body};
 use super::{Inner, PATH_AUTH_EPOCH};
-use crate::error::{AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError};
+use crate::error::{Error, ErrorKind, HttpError, TransportError};
 use crate::json;
-use crate::transport::Outgoing;
+use crate::transport::{Outgoing, bounded};
 
 const RESPONSE_MAX_BYTES: usize = 1024;
 
@@ -59,7 +57,7 @@ impl Epoch {
         *self.value() = Some(Arc::clone(epoch));
     }
 
-    fn forget(&self, used: &str) {
+    pub(super) fn forget(&self, used: &str) {
         let mut value = self.value();
         if value.as_deref() == Some(used) {
             *value = None;
@@ -99,19 +97,13 @@ impl Inner {
     }
 
     async fn fetch_auth_epoch(&self, deadline: Instant) -> Result<String, Error> {
-        let request = Outgoing {
-            method: Method::GET,
-            target: PATH_AUTH_EPOCH.to_owned(),
-            headers: HeaderMap::new(),
-            body: Vec::new(),
-        };
+        let request = Outgoing::get(PATH_AUTH_EPOCH);
         self.check_probe_route(&Method::GET, PATH_AUTH_EPOCH)?;
-        let mut incoming = bounded(
-            deadline,
-            self.transport.send(&self.base, &request, deadline),
-        )
-        .await
-        .map_err(|error| transport_error("discover authentication epoch", error))?;
+        let mut incoming = self
+            .transport
+            .send(&self.base, request, deadline)
+            .await
+            .map_err(|error| transport_error("discover authentication epoch", error))?;
         if let Some(refusal) = super::exchange::redirect_refusal(&self.base, &incoming) {
             return Err(transport_error("discover authentication epoch", refusal));
         }
@@ -137,25 +129,6 @@ impl Inner {
                 ReadError::Body(error) => transport_error("read authentication epoch", error),
             })?;
         parse_epoch(&payload)
-    }
-
-    pub(crate) fn should_refresh(
-        &self,
-        nonce: &str,
-        error: &HttpError,
-        refreshed: &mut bool,
-    ) -> bool {
-        if error.status() != 401 || error.code() != Some(AUTH_EPOCH_MISMATCH_CODE) {
-            return false;
-        }
-        let Some((used, _)) = nonce.split_once('.') else {
-            return false;
-        };
-        if !valid_epoch(used) {
-            return false;
-        }
-        self.epoch.forget(used);
-        !std::mem::replace(refreshed, true)
     }
 }
 

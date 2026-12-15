@@ -1,20 +1,16 @@
-#[cfg(test)]
-mod tests;
-
 use std::pin::Pin;
 use std::task::Context;
 
-use http::header::{CONNECTION, CONTENT_LENGTH, HOST};
-use http::{HeaderValue, Uri};
+use http::HeaderValue;
+use http::header::{CONNECTION, HOST};
 use http_body::{Body as _, SizeHint};
 use hyper::body::Incoming as HyperBody;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use super::h3::join_host_port;
 use super::{Body, Chunks, Driver, FramePoll, Incoming, Outgoing, spawn_driver, transport_failure};
-use crate::endpoint::BaseEndpoint;
+use crate::endpoint::{BaseEndpoint, join_host_port};
 use crate::error::{Error, ErrorKind};
 
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -67,7 +63,7 @@ impl Http1Transport {
     pub(crate) async fn send(
         &self,
         base: &BaseEndpoint,
-        request: &Outgoing,
+        request: Outgoing<'_>,
         deadline: Instant,
     ) -> Result<Incoming, Error> {
         let stream = Self::connect(base, deadline).await?;
@@ -98,25 +94,13 @@ impl Http1Transport {
     }
 }
 
-fn message(base: &BaseEndpoint, request: &Outgoing) -> Result<http::Request<Chunks>, Error> {
-    let target: Uri = format!("{}{}", base.path(), request.target)
-        .parse()
-        .map_err(|error| Error::caused("build iris request", error))?;
-    let length = request.body_length();
-    let mut message = http::Request::new(Chunks::from_outgoing(request));
-    *message.method_mut() = request.method.clone();
-    *message.uri_mut() = target;
-    *message.headers_mut() = request.headers.clone();
+fn message(base: &BaseEndpoint, request: Outgoing<'_>) -> Result<http::Request<Chunks>, Error> {
+    let mut message = request.into_message(base.path())?;
     let host = HeaderValue::from_str(base.host())
         .map_err(|error| Error::caused("build iris request", error))?;
     message.headers_mut().insert(HOST, host);
     message
         .headers_mut()
         .insert(CONNECTION, HeaderValue::from_static("close"));
-    if length > 0 {
-        message
-            .headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from(length));
-    }
     Ok(message)
 }

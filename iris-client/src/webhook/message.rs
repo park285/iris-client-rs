@@ -46,8 +46,8 @@ impl EventPayload {
 
 impl Serialize for EventPayload {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let raw = serde_json::value::RawValue::from_string(self.0.as_str().to_owned())
-            .map_err(serde::ser::Error::custom)?;
+        let raw: &serde_json::value::RawValue =
+            serde_json::from_str(self.get()).map_err(serde::ser::Error::custom)?;
         raw.serialize(serializer)
     }
 }
@@ -217,7 +217,7 @@ impl std::error::Error for ParseFailure {
 }
 
 fn within(value: &str, limit: usize) -> bool {
-    value.chars().count() <= limit
+    value.len() <= limit || value.chars().count() <= limit
 }
 
 fn required(value: &str) -> bool {
@@ -277,7 +277,9 @@ pub(super) fn parse_request(body: &[u8]) -> Result<WebhookRequest, ParseFailure>
     if normalized.is_empty() {
         return Err(ParseFailure::InvalidMessageId);
     }
-    request.message_id = normalized.to_owned();
+    if normalized.len() != request.message_id.len() {
+        request.message_id = normalized.to_owned();
+    }
     Ok(request)
 }
 
@@ -287,7 +289,7 @@ pub fn decode_message(body: &[u8]) -> Result<Message, Error> {
         .map_err(Error::foreign)
 }
 
-fn trimmed(mut value: String) -> String {
+pub(super) fn trimmed(mut value: String) -> String {
     value.truncate(value.trim_end().len());
     let leading = value.len() - value.trim_start().len();
     value.drain(..leading);

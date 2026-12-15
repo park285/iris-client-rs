@@ -1,4 +1,6 @@
-use super::{normalize_request, validate_response};
+use std::borrow::Cow;
+
+use super::{checked_chunk_length, normalize_request, validate_response};
 use crate::error::chain_text;
 use crate::types::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
 use base64ct::{Base64, Encoding};
@@ -167,10 +169,15 @@ fn request_normalization_trims_opaque_message_id() {
         .build()
         .expect("valid");
     assert_eq!(raw.message_id(), "message-1");
+    let checked = normalize_request(Cow::Borrowed(&raw)).expect("valid");
+    std::assert_matches!(checked, Cow::Borrowed(_));
+    let mut padded = raw.clone();
+    padded.message_id = "  message-1  ".to_owned();
     assert_eq!(
-        normalize_request(&raw).expect("valid").message_id(),
-        "message-1"
+        normalize_request(Cow::Borrowed(&padded)).unwrap().as_ref(),
+        &raw
     );
+    assert_eq!(padded.message_id(), "  message-1  ");
 }
 
 #[test]
@@ -203,9 +210,47 @@ fn final_chunks_accept_short_and_full_payloads_at_the_total_size_limit() {
         };
         validate_response(&response, &request).expect("valid final chunk");
         assert_eq!(
-            super::decode_chunk(&response.chunk_base64, request.length()).expect("chunk bytes"),
-            data
+            checked_chunk_length(&response.chunk_base64, request.length()).expect("chunk bytes"),
+            i64::try_from(data.len()).unwrap()
         );
+    }
+}
+
+#[test]
+fn base64_padding_is_only_valid_at_the_end_of_the_whole_chunk() {
+    let batch = super::BASE64_BLOCKS_PER_BATCH * 3;
+    for length in [batch - 2, batch - 1, batch, batch + 1, 2 * batch - 1] {
+        let encoded = Base64::encode_string(&vec![0x7b; length]);
+        let decoded = checked_chunk_length(&encoded, 512 * 1024).unwrap();
+        assert_eq!(decoded, i64::try_from(length).unwrap());
+        let mut extended = encoded;
+        extended.push_str("AQ==");
+        let result = checked_chunk_length(&extended, 512 * 1024);
+        assert_eq!(result.is_ok(), length.is_multiple_of(3));
+    }
+}
+
+#[test]
+fn base64_batch_boundaries_follow_canonical_whole_input_decoding() {
+    let base = "QUJD".repeat(2 * super::BASE64_BLOCKS_PER_BATCH);
+    let boundary = 4 * super::BASE64_BLOCKS_PER_BATCH;
+    for index in [
+        0,
+        boundary - 2,
+        boundary - 1,
+        boundary,
+        base.len() - 2,
+        base.len() - 1,
+    ] {
+        for replacement in ["=", "!", "0", "/", "+", "\n", "\r", "한"] {
+            let mut encoded = base.clone();
+            encoded.replace_range(index..=index, replacement);
+            let expected = Base64::decode_vec(&encoded).ok().map(|data| data.len());
+            let actual = checked_chunk_length(&encoded, 512 * 1024)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok());
+            assert_eq!(actual, expected, "{index} {replacement:?}");
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 mod h3;
 mod http1;
+#[cfg(test)]
+mod tests;
 
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -10,42 +11,86 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::{HeaderMap, Method};
+use http::header::CONTENT_LENGTH;
+use http::{HeaderMap, HeaderValue, Method, Request, Uri};
 use http_body::{Frame, SizeHint};
 use http_body_util::BodyExt;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-pub use self::h3::{H3Settings, H3Transport, is_loopback_host};
+pub use self::h3::{H3Settings, H3Transport};
 pub use self::http1::Http1Transport;
 use crate::endpoint::BaseEndpoint;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 pub use iris_h3::{DialGuard, GuardError, GuardFuture};
 
-pub struct Outgoing {
+pub struct Outgoing<'a> {
     pub method: Method,
-    pub target: String,
+    pub target: &'a str,
     pub headers: HeaderMap,
-    pub body: Vec<Bytes>,
+    pub body: Chunks,
 }
 
-impl Outgoing {
-    pub(crate) fn body_length(&self) -> usize {
-        self.body.iter().map(Bytes::len).sum()
+impl<'a> Outgoing<'a> {
+    pub fn get(target: &'a str) -> Self {
+        Self {
+            method: Method::GET,
+            target,
+            headers: HeaderMap::new(),
+            body: Chunks::Single(None),
+        }
+    }
+
+    fn into_message(self, prefix: &str) -> Result<Request<Chunks>, Error> {
+        let uri = Uri::try_from(format!("{prefix}{}", self.target))
+            .map_err(|error| Error::caused("build iris request", error))?;
+        let length = self.body.remaining();
+        let mut message = Request::new(self.body);
+        *message.method_mut() = self.method;
+        *message.uri_mut() = uri;
+        *message.headers_mut() = self.headers;
+        if length > 0 {
+            message
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(length));
+        }
+        Ok(message)
     }
 }
 
-pub struct Chunks {
-    pub chunks: VecDeque<Bytes>,
-    pub length: u64,
+#[derive(Clone)]
+pub enum Chunks {
+    Single(Option<Bytes>),
+    Multipart {
+        parts: std::vec::IntoIter<Bytes>,
+        remaining: u64,
+    },
 }
 
 impl Chunks {
-    pub fn from_outgoing(request: &Outgoing) -> Self {
-        let length = u64::try_from(request.body_length()).unwrap_or(u64::MAX);
-        Self {
-            chunks: request.body.iter().cloned().collect(),
-            length,
+    pub fn multipart(chunks: Vec<Bytes>) -> Self {
+        let length = chunks.iter().map(Bytes::len).sum::<usize>();
+        Self::Multipart {
+            parts: chunks.into_iter(),
+            remaining: u64::try_from(length).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        match self {
+            Self::Single(data) => data.as_ref().map_or(0, |bytes| bytes.len() as u64),
+            Self::Multipart { remaining, .. } => *remaining,
+        }
+    }
+
+    fn next(&mut self) -> Option<Bytes> {
+        match self {
+            Self::Single(data) => data.take(),
+            Self::Multipart { parts, remaining } => {
+                let chunk = parts.next()?;
+                *remaining -= chunk.len() as u64;
+                Some(chunk)
+            }
         }
     }
 }
@@ -58,21 +103,15 @@ impl http_body::Body for Chunks {
         self: Pin<&mut Self>,
         _context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let this = self.get_mut();
-        Poll::Ready(this.chunks.pop_front().map(|chunk| {
-            this.length = this
-                .length
-                .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            Ok(Frame::data(chunk))
-        }))
+        Poll::Ready(self.get_mut().next().map(|chunk| Ok(Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.chunks.is_empty()
+        self.remaining() == 0
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.length)
+        SizeHint::with_exact(self.remaining())
     }
 }
 
@@ -134,16 +173,18 @@ impl fmt::Debug for Transport {
 }
 
 impl Transport {
-    pub(crate) async fn send(
+    pub(crate) fn send(
         &self,
         base: &BaseEndpoint,
-        request: &Outgoing,
+        request: Outgoing<'_>,
         deadline: Instant,
-    ) -> Result<Incoming, Error> {
-        match self {
-            Self::H3(transport) => transport.send(base, request, deadline).await,
-            Self::Http1(transport) => transport.send(base, request, deadline).await,
-        }
+    ) -> impl Future<Output = Result<Incoming, Error>> + Send {
+        bounded(deadline, async move {
+            match self {
+                Self::H3(transport) => transport.send(base, request, deadline).await,
+                Self::Http1(transport) => transport.send(base, request, deadline).await,
+            }
+        })
     }
 
     pub(crate) async fn close(&self) {
@@ -151,6 +192,15 @@ impl Transport {
             transport.close().await;
         }
     }
+}
+
+pub async fn bounded<T>(
+    deadline: Instant,
+    future: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .unwrap_or_else(|_| Err(Error::from_kind(ErrorKind::DeadlineExceeded)))
 }
 
 pub type Driver = DropGuard<JoinHandle<()>, fn(JoinHandle<()>)>;

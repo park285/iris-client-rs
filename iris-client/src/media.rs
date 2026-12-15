@@ -1,11 +1,13 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
+
 use base64ct::{Base64, Encoding};
 
 use crate::error::Error;
-use crate::mime::MediaContentType;
-use crate::types::{MediaChunkRequest, MediaChunkResponse, MediaKind};
+use crate::mime;
+use crate::types::{MediaChunkRequest, MediaChunkResponse};
 
 pub const PATH_MEDIA_CHUNK: &str = "/media/chunk";
 
@@ -14,20 +16,7 @@ const MEDIA_MAX_COUNT: i64 = MEDIA_MAX_INDEX + 1;
 const MEDIA_MAX_CHUNK_BYTES: i64 = 512 * 1024;
 const MEDIA_MAX_TOTAL_BYTES: i64 = 30 * 1024 * 1024;
 
-pub struct MediaRequestFields<'a> {
-    pub message_id: &'a str,
-    pub source_generation_id: i64,
-    pub raw_source_log_id: i64,
-    pub source_log_id: i64,
-    pub chat_id: &'a str,
-    pub chat_log_id: &'a str,
-    pub kind: MediaKind,
-    pub media_index: i64,
-    pub offset: i64,
-    pub length: i64,
-}
-
-fn positive_decimal(label: &str, value: &str) -> Result<String, Error> {
+fn positive_decimal(label: &str, value: &str) -> Result<(), Error> {
     if value.trim().is_empty() {
         return Err(Error::invalid_input(format!("{label} must not be blank")));
     }
@@ -39,7 +28,7 @@ fn positive_decimal(label: &str, value: &str) -> Result<String, Error> {
             "{label} must be a canonical positive decimal"
         )));
     }
-    Ok(value.to_owned())
+    Ok(())
 }
 
 fn positive(label: &str, value: i64) -> Result<(), Error> {
@@ -51,34 +40,29 @@ fn positive(label: &str, value: i64) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn build_validated(fields: &MediaRequestFields<'_>) -> Result<MediaChunkRequest, Error> {
-    let message_id = fields.message_id.trim();
+pub fn normalize_request(
+    mut request: Cow<'_, MediaChunkRequest>,
+) -> Result<Cow<'_, MediaChunkRequest>, Error> {
+    let message_id = request.message_id().trim();
     if message_id.is_empty() {
         return Err(Error::invalid_input("messageId must not be blank"));
     }
-    if fields.source_generation_id < 0 {
+    if request.source_generation_id() < 0 {
         return Err(Error::invalid_input(format!(
             "sourceGenerationId must be non-negative, got {}",
-            fields.source_generation_id
+            request.source_generation_id()
         )));
     }
-    positive("rawSourceLogId", fields.raw_source_log_id)?;
-    positive("sourceLogId", fields.source_log_id)?;
-    let chat_id = positive_decimal("chatId", fields.chat_id)?;
-    let chat_log_id = positive_decimal("chatLogId", fields.chat_log_id)?;
-    check_range(fields.media_index, fields.offset, fields.length)?;
-    Ok(MediaChunkRequest {
-        message_id: message_id.to_owned(),
-        source_generation_id: fields.source_generation_id,
-        raw_source_log_id: fields.raw_source_log_id,
-        source_log_id: fields.source_log_id,
-        chat_id,
-        chat_log_id,
-        kind: fields.kind,
-        media_index: fields.media_index,
-        offset: fields.offset,
-        length: fields.length,
-    })
+    positive("rawSourceLogId", request.raw_source_log_id())?;
+    positive("sourceLogId", request.source_log_id())?;
+    positive_decimal("chatId", request.chat_id())?;
+    positive_decimal("chatLogId", request.chat_log_id())?;
+    check_range(request.media_index(), request.offset(), request.length())?;
+    if message_id.len() != request.message_id().len() {
+        let normalized = message_id.to_owned();
+        request.to_mut().message_id = normalized;
+    }
+    Ok(request)
 }
 
 fn check_range(media_index: i64, offset: i64, length: i64) -> Result<(), Error> {
@@ -110,21 +94,6 @@ fn check_range(media_index: i64, offset: i64, length: i64) -> Result<(), Error> 
     Ok(())
 }
 
-pub fn normalize_request(request: &MediaChunkRequest) -> Result<MediaChunkRequest, Error> {
-    build_validated(&MediaRequestFields {
-        message_id: request.message_id(),
-        source_generation_id: request.source_generation_id(),
-        raw_source_log_id: request.raw_source_log_id(),
-        source_log_id: request.source_log_id(),
-        chat_id: request.chat_id(),
-        chat_log_id: request.chat_log_id(),
-        kind: request.kind(),
-        media_index: request.media_index(),
-        offset: request.offset(),
-        length: request.length(),
-    })
-}
-
 fn lower_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -151,9 +120,7 @@ fn validate_metadata(response: &MediaChunkResponse, media_index: i64) -> Result<
             response.media_count
         )));
     }
-    if response.mime_type.trim() != response.mime_type
-        || MediaContentType::parse(&response.mime_type).is_err()
-    {
+    if response.mime_type.trim() != response.mime_type || !mime::valid_mime(&response.mime_type) {
         return Err(Error::invalid_input("mimeType is invalid"));
     }
     if !lower_sha256_hex(&response.sha256) {
@@ -164,20 +131,31 @@ fn validate_metadata(response: &MediaChunkResponse, media_index: i64) -> Result<
     Ok(())
 }
 
-pub fn decode_chunk(chunk: &str, requested: i64) -> Result<Vec<u8>, Error> {
+const BASE64_BLOCKS_PER_BATCH: usize = 1024;
+
+fn checked_chunk_length(chunk: &str, requested: i64) -> Result<i64, Error> {
     let max_encoded = (requested + 2) / 3 * 4;
     if i64::try_from(chunk.len()).unwrap_or(i64::MAX) > max_encoded {
         return Err(Error::invalid_input("chunkBase64 exceeds requested length"));
     }
-    let decoded = Base64::decode_vec(chunk)
-        .map_err(|_| Error::invalid_input("chunkBase64 must be canonical base64"))?;
-    let length = i64::try_from(decoded.len()).unwrap_or(i64::MAX);
+    let invalid = || Error::invalid_input("chunkBase64 must be canonical base64");
+    let mut scratch = [0; 3 * BASE64_BLOCKS_PER_BATCH];
+    let mut batches = chunk.as_bytes().chunks(4 * BASE64_BLOCKS_PER_BATCH);
+    let mut length = 0;
+    while let Some(batch) = batches.next() {
+        let decoded = Base64::decode(batch, &mut scratch).map_err(|_| invalid())?;
+        if batches.len() > 0 && decoded.len() != 3 * BASE64_BLOCKS_PER_BATCH {
+            return Err(invalid());
+        }
+        length += decoded.len();
+    }
+    let length = i64::try_from(length).map_err(|_| invalid())?;
     if length < 1 || length > requested {
         return Err(Error::invalid_input(format!(
             "decoded chunk length must be between 1 and {requested}, got {length}"
         )));
     }
-    Ok(decoded)
+    Ok(length)
 }
 
 fn validate_range(
@@ -213,11 +191,7 @@ pub fn validate_response(
 ) -> Result<(), Error> {
     validate_metadata(response, request.media_index())
         .map_err(|error| error.context("validate metadata"))?;
-    let decoded = decode_chunk(&response.chunk_base64, request.length())
+    let length = checked_chunk_length(&response.chunk_base64, request.length())
         .map_err(|error| error.context("decode chunk"))?;
-    validate_range(
-        response,
-        request,
-        i64::try_from(decoded.len()).unwrap_or(i64::MAX),
-    )
+    validate_range(response, request, length)
 }

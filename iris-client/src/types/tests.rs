@@ -23,7 +23,7 @@ fn text_request<'a>(
         room: "room-a",
         data: "hello",
         thread_id,
-        mentions: Vec::new(),
+        mentions: &[],
     }
 }
 
@@ -62,7 +62,7 @@ fn reply_request_json_omits_empty_options() {
 fn reply_request_json_encodes_numeric_and_text_mentions() {
     let mut request = text_request(None, None);
     request.data = "@홍길동 hello";
-    request.mentions = vec![
+    let mentions = [
         ReplyMention::by_nickname(MentionUserId::Number(123_456_789), "홍길동").expect("mention"),
         ReplyMention::by_range(
             MentionUserId::Number(987_654_321),
@@ -73,6 +73,7 @@ fn reply_request_json_encodes_numeric_and_text_mentions() {
         ReplyMention::by_nickname(MentionUserId::Text("talk-text-id".to_owned()), "홍길동")
             .expect("text mention"),
     ];
+    request.mentions = &mentions;
     assert_eq!(
         serde_json::to_string(&request).expect("encode"),
         r#"{"type":"text","room":"room-a","data":"@홍길동 hello","mentions":[{"userId":123456789,"nickname":"홍길동"},{"userId":987654321,"at":[1],"len":3},{"userId":"talk-text-id","nickname":"홍길동"}]}"#

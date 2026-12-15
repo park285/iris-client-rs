@@ -14,8 +14,8 @@ use super::support::{
     ACCEPTED, Answer, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, TurnAnswer,
     serve, success_for,
 };
-use crate::client::exchange::{self, Attempt};
-use crate::client::{Client, PATH_REPLY, json_prepared};
+use crate::client::request;
+use crate::client::{Client, PATH_REPLY};
 use crate::error::{Error, HttpError};
 use crate::hmac::IRIS_NONCE;
 use crate::types::{
@@ -575,25 +575,11 @@ async fn late_epoch_error_cannot_evict_the_refreshed_value() {
 async fn close_after_signing_refuses_dispatch_on_a_clone() {
     let server = discovering(|| Reply::epoch(EPOCH)).await;
     let client = server.client();
-    let prepared = json_prepared(PATH_REPLY, &"outgoing").expect("prepare");
-    let mut attempt = Attempt {
-        deadline: tokio::time::Instant::now() + Duration::from_secs(3),
-        refreshed: false,
-    };
-    let outgoing = client
-        .inner
-        .sign(&prepared, attempt.deadline)
-        .await
-        .expect("sign");
-    let call = exchange::Call {
-        prepared: &prepared,
-        op: "post",
-        path: PATH_REPLY,
-        base: None,
-        idempotent: false,
-    };
+    let call = request::Call::json(PATH_REPLY, &"outgoing", false).expect("prepare");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let signed = client.inner.sign(&call, deadline).await.expect("sign");
     client.clone().close().await;
-    let Err(error) = client.inner.execute(outgoing, &call, &mut attempt).await else {
+    let Err(error) = client.inner.execute(signed).await else {
         panic!("closed client dispatched signed request");
     };
     assert!(error.is_closed() && error.is_not_sent() && !error.is_retryable());

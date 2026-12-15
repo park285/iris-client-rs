@@ -105,6 +105,14 @@ fn request_json_round_trips_optional_fields() {
 }
 
 #[test]
+fn event_payload_serialization_preserves_lexemes_and_internal_whitespace() {
+    let text = "한".repeat(43_690);
+    let input = format!(r#"{{"value" : 1.250e+2, "escape": "\u0061", "text":"{text}"}}"#);
+    let payload = EventPayload::from_json(&input).expect("payload");
+    assert_eq!(serde_json::to_string(&payload).expect("serialize"), input);
+}
+
+#[test]
 fn request_json_embeds_event_payload() {
     let with_payload = WebhookRequest {
         message_type: "member_nickname_updated".to_owned(),
