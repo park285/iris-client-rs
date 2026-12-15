@@ -180,6 +180,7 @@ impl Transport {
         deadline: Instant,
     ) -> impl Future<Output = Result<Incoming, Error>> + Send {
         bounded(deadline, async move {
+            check_send_deadline(deadline)?;
             match self {
                 Self::H3(transport) => transport.send(base, request, deadline).await,
                 Self::Http1(transport) => transport.send(base, request, deadline).await,
@@ -192,6 +193,16 @@ impl Transport {
             transport.close().await;
         }
     }
+}
+
+pub fn check_send_deadline(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        return Err(Error::not_sent(
+            "",
+            Some(Error::from_kind(ErrorKind::DeadlineExceeded)),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn bounded<T>(

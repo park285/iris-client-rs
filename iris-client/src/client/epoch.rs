@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use http::Method;
@@ -9,7 +12,7 @@ use super::exchange::{read_capped, read_error_body_capped, retry_after_of, trunc
 use super::{Inner, PATH_AUTH_EPOCH};
 use crate::error::{Error, ErrorKind, HttpError, TransportError};
 use crate::json;
-use crate::transport::{Outgoing, bounded};
+use crate::transport::{Outgoing, bounded, check_send_deadline};
 
 const RESPONSE_MAX_BYTES: usize = 1024;
 
@@ -68,10 +71,8 @@ impl Epoch {
 impl Inner {
     pub(crate) async fn auth_epoch(&self, deadline: Instant) -> Result<Arc<str>, Error> {
         self.check_open()?;
-        if Instant::now() >= deadline {
-            let error = Error::from_kind(ErrorKind::DeadlineExceeded);
-            return Err(transport_error("discover authentication epoch", error));
-        }
+        check_send_deadline(deadline)
+            .map_err(|error| transport_error("discover authentication epoch", error))?;
         if let Some(value) = self.epoch.current() {
             return Ok(value);
         }
@@ -79,6 +80,8 @@ impl Inner {
             .await
             .map_err(|error| transport_error("wait for authentication epoch", error))?;
         self.check_open()?;
+        check_send_deadline(deadline)
+            .map_err(|error| transport_error("wait for authentication epoch", error))?;
         if let Some(value) = self.epoch.current() {
             return Ok(value);
         }
