@@ -8,14 +8,14 @@
 
 | 전이 | 대응하는 `iris-client/src/` 코드 |
 |---|---|
-| `Check` | `client.rs`의 `Inner::check_open`, `client/epoch.rs`에서 로딩 잠금 뒤, `client/exchange.rs`의 `dispatch` 직전 검사다. `client/send.rs` 등 각 진입점의 반복 검사를 첫 단계로 묶는다. |
+| `Check` | `client.rs`의 `Inner::check_open`, `client/request.rs`의 `check_probe_route`, `client/epoch.rs`의 로딩 잠금 획득 직후 검사와 `client/exchange.rs`의 `dispatch` 진입 검사를 포함합니다. `client/send.rs` 등 각 진입점의 반복 검사는 첫 단계로 묶습니다. |
 | `Dispatch`, `Return` | 마지막 허가와 실제 호출, 반환을 분리한다. 허가 이후 종료가 끼어들 수 있다. 실제 전송 결과가 실패일 수도 있다. `PreserveDispatchedResult`는 관측된 결과를 SDK 종료 플래그만으로 덮어쓰는지 검사한다. |
 | `StartClose`, `Lock`, `Spawn` | `Client::close`의 첫 실행에서 공유 플래그를 설정한다. `finish_close`는 뮤텍스를 잡고 H3 정리 작업의 핸들을 보관한다. |
 | `CancelWaiter`, `FinishTask`, `LoseRuntime`, `Join`, `ReturnClose` | 대기 취소는 잠금만 놓는다. 작업 성공은 `Complete`, 작업 취소를 확인한 경우는 `Pending`으로 돌아간다. 작업의 생존 개수와 완료 확인을 별도로 기록한다. |
 
 ## 검증
 
-`iris-shared-h3` 0.3.2는 서버 쪽 연결 제한과 개인 키 읽기를 변경한다. 클라이언트가 발신을 허가하는 시점, 정리 작업의 소유권과 종료 대기는 바뀌지 않았다.
+`Signed`를 만든 뒤에도 `execute`는 매 발신 때 `dispatch`를 거칩니다. 발신을 허가한 뒤 `transport.rs`의 `Transport::send`가 호출 기한을 적용하고 두 전송 방식이 `Outgoing::into_message`로 요청을 조립합니다. 종료 플래그를 확인한 시점과 실제 전송 사이에는 여전히 종료가 끼어들 수 있습니다. 발신 허가 전 기한 만료와 잠금 대기 중 기한 만료는 [인증 갱신 모델](../ClientEpochRefresh/COVERAGE.md)에서 검사합니다. 정리 작업의 소유권과 대기 취소 조건은 유지됩니다.
 
 기본 H3 설정은 생성 20,794개, 고유 5,916개, 깊이 23이었다. `Http1.cfg`는 생성 311개, 고유 133개, 깊이 11이었다. 둘 다 큐 0개와 종료 0을 확인했다.
 
@@ -36,6 +36,6 @@ TLC_WORKERS=2 bash scripts/ci/verify-tools.sh formal
 cargo test --locked -p iris-client-rs --lib -- client::tests::closed:: close_after_signing_refuses_dispatch_on_a_clone
 ```
 
-동기화 커밋: 73a29ea57a1832c74d1eccd63e835bb8b37843de. 구현과 함께 이 변경에서 추가한 대조 시험도 검토했다. `seal.sha256`에 기록했다.
+동기화 커밋: c2bb6be1cc6dab2b6c21f9e1fe863c9d3e6df7b5. 이 커밋의 구현과 회귀 테스트를 현재 검증 파일의 기준으로 삼았습니다. `seal.sha256`에서 구현과 검증 파일의 일치 여부를 확인합니다.
 
 Tokio 1.54.2의 런타임 깨우기와 예외 처리 변경을 대조했습니다. 인증 갱신·종료 상태와 네트워크 전송 전 확인의 순서와 모델의 가정은 유지됩니다. 이 모델은 내부 런타임에서 연쇄적으로 발생한 패닉을 다루지 않습니다.
