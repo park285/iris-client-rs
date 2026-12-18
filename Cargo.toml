@@ -19,22 +19,22 @@ h3-quinn = "0.0.12"
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
 httputil = { package = "iris-shared-httputil", version = "0.2.2" }
-iris-h3 = { package = "iris-shared-h3", version = "0.3.2" }
+iris-h3 = { package = "iris-shared-h3", version = "0.3.3" }
 jsonv = { package = "iris-shared-jsonv", version = "0.2.1" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.2"
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
