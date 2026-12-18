@@ -24,7 +24,7 @@ bash scripts/ci/verify-tools.sh formal
 cargo test --locked -p iris-client-rs --lib -- reply::tests:: error::tests::client_request_id_conflict_predicates h3_refresh_and_reissue_have_separate_budgets
 ```
 
-Lean 4.36.0에서 빌드와 153개 선언의 공리 감사를 통과했다. `every_reissue_trace_stops_at_the_first_terminal_result`는 실제 함수에 7종 결과의 3단계 조합 343개를 입력하고 첫 종결 위치와 실제 호출 ID·세대·오류를 대조한다. `h3_refresh_and_reissue_have_separate_budgets`는 로컬 H3 서버에서 401, 409, 401, 409, 401, 202 순서로 응답했다. epoch 조회 4회와 발신 6회, 같은 세대의 본문 일치 및 서로 다른 epoch의 서명, 세 세대의 ID를 확인했다. 별도 시험으로 0~161바이트 원본과 두 세대, 숫자 접미사, 두 번째 파생 실패를 확인했다.
+Lean 4.37.1에서 빌드와 168개 선언의 공리 감사를 통과했다. `every_reissue_trace_stops_at_the_first_terminal_result`는 실제 함수에 7종 결과의 3단계 조합 343개를 입력하고 첫 종결 위치와 실제 호출 ID·세대·오류를 대조한다. `h3_refresh_and_reissue_have_separate_budgets`는 로컬 H3 서버에서 401, 409, 401, 409, 401, 202 순서로 응답했다. epoch 조회 4회와 발신 6회, 같은 세대의 본문 일치 및 서로 다른 epoch의 서명, 세 세대의 ID를 확인했다. 별도 시험으로 0~161바이트 원본과 두 세대, 숫자 접미사, 두 번째 파생 실패를 확인했다.
 
 저장소 밖 복사본에서 `lake build --wfail`로 여덟 변형이 각각 종료 1로 실패했다. HTTP 상태 또는 충돌 코드를 바꾸면 `conflict_exact`, 세대 건너뛰기·파생 실패 세대 오류·소진 후 추가 호출은 `run_valid`, 접미사 동일화는 `suffix_distinct`, 길이 상한 축소와 중첩 허용은 `reissue_exact`에서 막혔다.
 
