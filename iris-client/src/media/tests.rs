@@ -217,8 +217,31 @@ fn final_chunks_accept_short_and_full_payloads_at_the_total_size_limit() {
 }
 
 #[test]
+fn all_ascii_substitutions_match_the_canonical_decoder() {
+    for input in ["QUJDAA==", "QUJDAAE=", "QUJD+/8A"] {
+        for index in 0..input.len() {
+            for byte in 0..=127_u8 {
+                let mut encoded = input.to_owned();
+                encoded.replace_range(index..=index, &char::from(byte).to_string());
+                let expected = Base64::decode_vec(&encoded).ok().map(|data| data.len());
+                assert_eq!(
+                    super::canonical_base64_length(encoded.as_bytes()),
+                    expected,
+                    "{encoded:?}",
+                );
+            }
+        }
+        for end in 1..input.len() {
+            let partial = &input[..end];
+            let expected = Base64::decode_vec(partial).ok().map(|data| data.len());
+            assert_eq!(super::canonical_base64_length(partial.as_bytes()), expected);
+        }
+    }
+}
+
+#[test]
 fn base64_padding_is_only_valid_at_the_end_of_the_whole_chunk() {
-    let batch = super::BASE64_BLOCKS_PER_BATCH * 3;
+    let batch = 1024 * 3;
     for length in [batch - 2, batch - 1, batch, batch + 1, 2 * batch - 1] {
         let encoded = Base64::encode_string(&vec![0x7b; length]);
         let decoded = checked_chunk_length(&encoded, 512 * 1024).unwrap();
@@ -231,9 +254,9 @@ fn base64_padding_is_only_valid_at_the_end_of_the_whole_chunk() {
 }
 
 #[test]
-fn base64_batch_boundaries_follow_canonical_whole_input_decoding() {
-    let base = "QUJD".repeat(2 * super::BASE64_BLOCKS_PER_BATCH);
-    let boundary = 4 * super::BASE64_BLOCKS_PER_BATCH;
+fn base64_interior_and_final_quartets_follow_whole_input_decoding() {
+    let boundary = super::BASE64_SCAN_BLOCK;
+    let base = "QUJD".repeat(boundary / 2);
     for index in [
         0,
         boundary - 2,
