@@ -14,6 +14,7 @@ pub const PATH_MEDIA_CHUNK: &str = "/media/chunk";
 const MEDIA_MAX_INDEX: i64 = 9;
 const MEDIA_MAX_COUNT: i64 = MEDIA_MAX_INDEX + 1;
 const MEDIA_MAX_CHUNK_BYTES: i64 = 512 * 1024;
+const BASE64_SCAN_BLOCK: usize = 4 * 1024;
 const MEDIA_MAX_TOTAL_BYTES: i64 = 30 * 1024 * 1024;
 
 fn positive_decimal(label: &str, value: &str) -> Result<(), Error> {
@@ -131,7 +132,25 @@ fn validate_metadata(response: &MediaChunkResponse, media_index: i64) -> Result<
     Ok(())
 }
 
-const BASE64_BLOCKS_PER_BATCH: usize = 1024;
+fn canonical_base64_length(encoded: &[u8]) -> Option<usize> {
+    if encoded.is_empty() {
+        return Some(0);
+    }
+    let (prefix, tail) = encoded.split_last_chunk::<4>()?;
+    if !prefix.len().is_multiple_of(4) {
+        return None;
+    }
+    let valid_prefix = prefix.chunks(BASE64_SCAN_BLOCK).all(|block| {
+        block.iter().fold(true, |valid, byte| {
+            valid & (byte.is_ascii_alphanumeric() | matches!(byte, b'+' | b'/'))
+        })
+    });
+    if !valid_prefix {
+        return None;
+    }
+    let last = Base64::decode(tail, &mut [0; 3]).ok()?.len();
+    Some(prefix.len() / 4 * 3 + last)
+}
 
 fn checked_chunk_length(chunk: &str, requested: i64) -> Result<i64, Error> {
     let max_encoded = (requested + 2) / 3 * 4;
@@ -139,17 +158,9 @@ fn checked_chunk_length(chunk: &str, requested: i64) -> Result<i64, Error> {
         return Err(Error::invalid_input("chunkBase64 exceeds requested length"));
     }
     let invalid = || Error::invalid_input("chunkBase64 must be canonical base64");
-    let mut scratch = [0; 3 * BASE64_BLOCKS_PER_BATCH];
-    let mut batches = chunk.as_bytes().chunks(4 * BASE64_BLOCKS_PER_BATCH);
-    let mut length = 0;
-    while let Some(batch) = batches.next() {
-        let decoded = Base64::decode(batch, &mut scratch).map_err(|_| invalid())?;
-        if batches.len() > 0 && decoded.len() != 3 * BASE64_BLOCKS_PER_BATCH {
-            return Err(invalid());
-        }
-        length += decoded.len();
-    }
-    let length = i64::try_from(length).map_err(|_| invalid())?;
+    let length = canonical_base64_length(chunk.as_bytes())
+        .and_then(|length| i64::try_from(length).ok())
+        .ok_or_else(invalid)?;
     if length < 1 || length > requested {
         return Err(Error::invalid_input(format!(
             "decoded chunk length must be between 1 and {requested}, got {length}"
