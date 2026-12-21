@@ -34,6 +34,34 @@ fn http_status_classification_matches_iris_contract() {
 }
 
 #[test]
+fn http_status_boundaries_keep_every_predicate() {
+    let mismatch = Some("AUTH_EPOCH_MISMATCH");
+    let cases = [
+        (399_u16, None, [false, false, false, false, false, false]),
+        (400, None, [false, true, false, false, false, false]),
+        (401, None, [false, true, true, false, false, false]),
+        (401, mismatch, [true, false, false, false, true, true]),
+        (403, None, [false, true, true, false, false, false]),
+        (429, None, [true, false, false, true, false, true]),
+        (499, None, [false, true, false, false, false, false]),
+        (500, None, [true, false, false, false, false, true]),
+        (600, None, [true, false, false, false, false, true]),
+    ];
+    for (status, code, expected) in cases {
+        let error = http(status, code);
+        let observed = [
+            error.is_retryable(),
+            error.is_permanent(),
+            error.is_auth_failed(),
+            error.is_rate_limited(),
+            error.is_not_sent(),
+            transport(true, Some(error)).is_retryable(),
+        ];
+        assert_eq!(observed, expected, "{status} {code:?}");
+    }
+}
+
+#[test]
 fn epoch_mismatch_is_retryable_and_not_sent() {
     let mismatch = http(401, Some("AUTH_EPOCH_MISMATCH"));
     assert!(mismatch.is_retryable() && mismatch.is_not_sent());
