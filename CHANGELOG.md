@@ -2,6 +2,10 @@
 
 ## 미출시
 
+- 미디어 응답에 `Content-Length`가 있으면 한 번만 허용하며 실제 수신 바이트 수와 다르면 거절합니다.
+
+- `/media/chunk` 성공 응답을 원본 바이트와 `X-Iris-Media` 메타데이터로 바꿨습니다. `MediaChunkResponse.chunk_base64` 대신 `chunk`를 사용하고 Iris와 함께 갱신하세요.
+
 - HTTP 오류의 재시도·영구 실패·인증 실패·호출 제한 판정을 `http_flags`의 상태 코드 `match` 한 곳으로 모으고 `HttpError`의 내부 판정 메서드 네 개를 지웠습니다. 공개 `Error::is_*` 결과와 전송 오류로 감쌌을 때의 재시도 판단은 같습니다.
 
 ## v0.3.6 - 2026-12-20

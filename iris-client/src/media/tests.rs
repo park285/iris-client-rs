@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 
-use super::{checked_chunk_length, normalize_request, validate_response};
+use super::{decode_response, normalize_request, validate_response};
 use crate::error::chain_text;
 use crate::types::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
-use base64ct::{Base64, Encoding};
+use bytes::Bytes;
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue};
 
 fn base_builder() -> MediaChunkRequestBuilder {
     MediaChunkRequest::builder()
@@ -25,7 +27,7 @@ fn request() -> MediaChunkRequest {
 
 fn response() -> MediaChunkResponse {
     MediaChunkResponse {
-        chunk_base64: "AAE=".to_owned(),
+        chunk: Bytes::from_static(&[0, 1]),
         total_length: 2,
         mime_type: "image/png".to_owned(),
         sha256: "a".repeat(64),
@@ -109,36 +111,19 @@ static RESPONSE_CASES: &[ResponseCase] = &[
     (|r, _| r.sha256 = "a".repeat(63), "sha256 must be lowercase"),
     (|r, _| r.sha256 = "g".repeat(64), "sha256 must be lowercase"),
     (
-        |r, _| r.chunk_base64 = String::new(),
-        "decoded chunk length must be between",
-    ),
-    (|r, _| r.chunk_base64 = "AAE".to_owned(), "canonical base64"),
-    (
-        |r, _| r.chunk_base64 = "AAF=".to_owned(),
-        "canonical base64",
-    ),
-    (
-        |r, _| r.chunk_base64 = "AA=E".to_owned(),
-        "canonical base64",
-    ),
-    (
-        |r, _| r.chunk_base64 = "AAE\n".to_owned(),
-        "canonical base64",
-    ),
-    (
-        |r, _| r.chunk_base64 = "AA-_".to_owned(),
-        "canonical base64",
+        |r, _| r.chunk = Bytes::new(),
+        "chunk length must be between",
     ),
     (
         |_, q| *q = q.clone().length(1),
-        "decoded chunk length must be between",
+        "chunk length must be between",
     ),
     (|r, _| r.total_length = 1, "beyond totalLength"),
     (|r, _| r.total_length = 3, "eof does not match"),
     (
         |r, q| {
             *q = q.clone().length(2);
-            r.chunk_base64 = "AA==".to_owned();
+            r.chunk = Bytes::from_static(&[0]);
             r.total_length = 4;
             r.eof = false;
         },
@@ -204,77 +189,67 @@ fn final_chunks_accept_short_and_full_payloads_at_the_total_size_limit() {
             .build()
             .expect("final chunk request");
         let response = MediaChunkResponse {
-            chunk_base64: Base64::encode_string(&data),
+            chunk: data.into(),
             total_length,
             ..response()
         };
         validate_response(&response, &request).expect("valid final chunk");
-        assert_eq!(
-            checked_chunk_length(&response.chunk_base64, request.length()).expect("chunk bytes"),
-            i64::try_from(data.len()).unwrap()
+    }
+}
+
+#[test]
+fn media_response_requires_exactly_one_strict_metadata_header_and_raw_bytes() {
+    let valid = format!(
+        r#"{{"totalLength":2,"mimeType":"image/png","sha256":"{}","eof":true,"mediaCount":1}}"#,
+        "a".repeat(64)
+    );
+    let body = Bytes::from_static(&[0, 1]);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    assert!(decode_response(&headers, body.clone()).is_err());
+    for invalid in [
+        valid.replace(
+            r#""mediaCount":1"#,
+            r#""mediaCount":1,"path":"/private/cache""#,
+        ),
+        valid.replace(r#","mediaCount":1"#, ""),
+        valid.replace(r#""mediaCount":1"#, r#""mediaCount":1,"mediaCount":1"#),
+        format!("{valid}{{}}"),
+        valid.replace(r#""eof":true"#, r#""eof":null"#),
+        valid.replace("mediaCount", "MediaCount"),
+        format!("{}{valid}", " ".repeat(1024)),
+    ] {
+        headers.insert("x-iris-media", HeaderValue::from_str(&invalid).unwrap());
+        assert!(
+            decode_response(&headers, body.clone()).is_err(),
+            "{invalid}"
         );
     }
-}
-
-#[test]
-fn all_ascii_substitutions_match_the_canonical_decoder() {
-    for input in ["QUJDAA==", "QUJDAAE=", "QUJD+/8A"] {
-        for index in 0..input.len() {
-            for byte in 0..=127_u8 {
-                let mut encoded = input.to_owned();
-                encoded.replace_range(index..=index, &char::from(byte).to_string());
-                let expected = Base64::decode_vec(&encoded).ok().map(|data| data.len());
-                assert_eq!(
-                    super::canonical_base64_length(encoded.as_bytes()),
-                    expected,
-                    "{encoded:?}",
-                );
-            }
-        }
-        for end in 1..input.len() {
-            let partial = &input[..end];
-            let expected = Base64::decode_vec(partial).ok().map(|data| data.len());
-            assert_eq!(super::canonical_base64_length(partial.as_bytes()), expected);
-        }
-    }
-}
-
-#[test]
-fn base64_padding_is_only_valid_at_the_end_of_the_whole_chunk() {
-    let batch = 1024 * 3;
-    for length in [batch - 2, batch - 1, batch, batch + 1, 2 * batch - 1] {
-        let encoded = Base64::encode_string(&vec![0x7b; length]);
-        let decoded = checked_chunk_length(&encoded, 512 * 1024).unwrap();
-        assert_eq!(decoded, i64::try_from(length).unwrap());
-        let mut extended = encoded;
-        extended.push_str("AQ==");
-        let result = checked_chunk_length(&extended, 512 * 1024);
-        assert_eq!(result.is_ok(), length.is_multiple_of(3));
-    }
-}
-
-#[test]
-fn base64_interior_and_final_quartets_follow_whole_input_decoding() {
-    let boundary = super::BASE64_SCAN_BLOCK;
-    let base = "QUJD".repeat(boundary / 2);
-    for index in [
-        0,
-        boundary - 2,
-        boundary - 1,
-        boundary,
-        base.len() - 2,
-        base.len() - 1,
+    headers.insert("x-iris-media", HeaderValue::from_str(&valid).unwrap());
+    check_declared_length(&mut headers, &body);
+    for (key, value) in [
+        ("x-iris-media", valid.as_str()),
+        (CONTENT_TYPE.as_str(), "application/octet-stream"),
+        (CONTENT_ENCODING.as_str(), "gzip"),
+        (CONTENT_LENGTH.as_str(), "2"),
     ] {
-        for replacement in ["=", "!", "0", "/", "+", "\n", "\r", "한"] {
-            let mut encoded = base.clone();
-            encoded.replace_range(index..=index, replacement);
-            let expected = Base64::decode_vec(&encoded).ok().map(|data| data.len());
-            let actual = checked_chunk_length(&encoded, 512 * 1024)
-                .ok()
-                .and_then(|n| usize::try_from(n).ok());
-            assert_eq!(actual, expected, "{index} {replacement:?}");
-        }
+        let mut repeated = headers.clone();
+        repeated.append(key, HeaderValue::from_str(value).unwrap());
+        assert!(decode_response(&repeated, body.clone()).is_err());
     }
+}
+
+fn check_declared_length(headers: &mut HeaderMap, body: &Bytes) {
+    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
+    for invalid in ["", "1", "3", "+2", "2, 2", "18446744073709551616"] {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static(invalid));
+        assert!(decode_response(headers, body.clone()).is_err(), "{invalid}");
+    }
+    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2"));
+    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
 }
 
 #[test]
@@ -294,7 +269,7 @@ fn chunk_boundaries_reject_empty_oversized_and_inconsistent_final_payloads() {
             .build()
             .expect("valid request");
         let response = MediaChunkResponse {
-            chunk_base64: Base64::encode_string(&vec![0xa5; actual]),
+            chunk: vec![0xa5; actual].into(),
             total_length,
             eof,
             ..response()

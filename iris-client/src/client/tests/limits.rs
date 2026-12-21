@@ -231,8 +231,7 @@ async fn reply_decode_failures_are_transport_errors() {
 async fn interrupted_query_and_media_bodies_are_retryable_transport_errors() {
     let status =
         serve_protected(|_| async { Reply::json(200, r#"{"requestId":"#).failing() }).await;
-    let media =
-        serve_protected(|_| async { Reply::json(200, r#"{"totalLength":"#).failing() }).await;
+    let media = serve_protected(|_| async { super::support::media_reply("a").failing() }).await;
     let fetched = media
         .client()
         .fetch_media_chunk(&media_request("message-1"))
@@ -244,6 +243,30 @@ async fn interrupted_query_and_media_bodies_are_retryable_transport_errors() {
         let idempotent = error.transport_error().map(TransportError::idempotent);
         assert!(idempotent == Some(true) && error.is_retryable(), "{error}");
     }
+}
+
+#[tokio::test]
+async fn media_read_is_bounded_by_the_requested_chunk_and_rejects_json_success() {
+    let large = constant(|| super::support::media_reply(vec![0; 512 * 1024 + 1])).await;
+    let request = media_request("message-1");
+    let error = large
+        .client()
+        .fetch_media_chunk(&request)
+        .await
+        .expect_err("too large");
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::ResponseTooLarge {
+            limit: Some(524_288)
+        }
+    ));
+    let json = constant(|| Reply::json(200, "{}")).await;
+    let error = json
+        .client()
+        .fetch_media_chunk(&request)
+        .await
+        .expect_err("not binary");
+    assert!(!error.is_retryable());
 }
 
 #[tokio::test]

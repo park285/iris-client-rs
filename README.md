@@ -45,7 +45,8 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 
 - 미디어의 `offset`은 0 이상 30 MiB 미만이고 실제 파일 끝보다 앞서야 합니다. `length`는 1바이트 이상 512 KiB 이하의 요청 상한입니다. 30 MiB 파일에서 끝까지 100바이트가 남은 위치에 512 KiB를 요청하면 마지막 100바이트와 `eof=true`를 받습니다.
 - 호출 future를 놓으면 해당 호출의 대기가 취소됩니다. 인증 epoch 조회와 갱신, 전송, 응답 읽기는 같은 절대 기한을 사용합니다. 인증 갱신 잠금을 얻거나 하위 전송을 시작할 때 이미 기한에 도달했으면 전송을 시작하지 않고 `is_not_sent()`와 `is_deadline_exceeded()`가 모두 참인 오류를 반환합니다. 이미 시작한 전송은 이 검사로 취소하지 않습니다. 동기식 JSON 디코딩 도중에 타이머가 실행을 중단하지는 않습니다. `ClientBuilder`, `DialGuardOptions`, `HandlerBuilder`는 `Duration::ZERO`를 명시적으로 거부합니다.
-- 일반 조회와 답장 성공 응답은 JSON 값과 뒤따르는 공백을 합쳐 최대 16 MiB입니다. 뒤따르는 공백은 최대 512바이트입니다. 한 프레임에서 값이 완성되면 수신 버퍼를 공유하고, 분할된 응답은 첫 프레임에서 크기 힌트로 미리 확보하는 공간을 1 MiB로 제한합니다. `/media/chunk`의 전체 JSON 응답은 1 MiB까지 읽습니다.
+- 일반 조회와 답장 성공 응답은 JSON 값과 뒤따르는 공백을 합쳐 최대 16 MiB입니다. 뒤따르는 공백은 최대 512바이트입니다. 한 프레임에서 값이 완성되면 수신 버퍼를 공유하고, 분할된 응답은 첫 프레임에서 크기 힌트로 미리 확보하는 공간을 1 MiB로 제한합니다.
+- `/media/chunk`는 서명한 JSON 요청에 `200 application/octet-stream`으로 응답합니다. `X-Iris-Media` 헤더 하나에 `totalLength`, `mimeType`, `sha256`, `eof`, `mediaCount`를 담은 JSON을 보내며 상한은 1,024바이트입니다. `MediaChunkResponse.chunk`는 요청 길이 이하의 원본 `Bytes`입니다. 이전 JSON 응답과 호환되지 않으므로 Iris와 SDK를 함께 전환합니다.
 - `ReplyFile`은 메모리 `Bytes`를 전송하며 생성 시 파일명·크기·MIME(`MediaContentType`)를 검증합니다. `send_multiple_images`는 이미지를 `&[Bytes]`로 빌립니다.
 - 생략 가능한 조회 값은 `Option`으로 받습니다(`Option<NonZeroU32>` 등). `get_members_with_profile_refresh`는 `profile_user_id`를 항상 보냅니다.
 - `h3_ca_cert_file`은 `impl Into<PathBuf>`를 받으며 설정하지 않으면 H3 클라이언트를 만들지 않습니다.

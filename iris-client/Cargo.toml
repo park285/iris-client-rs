@@ -19,7 +19,6 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
-base64ct = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }

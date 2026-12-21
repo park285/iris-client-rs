@@ -5,10 +5,10 @@ use bytes::Bytes;
 use serde_json::json;
 
 use super::{
-    MediaChunkResponse, MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent,
-    MentionUserId, NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest,
-    ReplyAcceptedResponse, ReplyFile, ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest,
-    ReplyState, ReplyStatusSnapshot, RoomListResponse, StatsResponse,
+    MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent, MentionUserId,
+    NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest, ReplyAcceptedResponse,
+    ReplyFile, ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, ReplyState,
+    ReplyStatusSnapshot, RoomListResponse, StatsResponse,
 };
 use crate::json::decode;
 use crate::mime::MediaContentType;
@@ -294,30 +294,4 @@ fn recent_messages_request_omits_empty_filters() {
         serde_json::to_string(&request).expect("encode"),
         r#"{"chatId":1,"limit":50}"#
     );
-}
-
-#[test]
-fn media_chunk_response_requires_every_member_exactly() {
-    let sha = "a".repeat(64);
-    let valid = format!(
-        r#"{{"chunkBase64":"AA==","totalLength":1,"mimeType":"image/png","sha256":"{sha}","eof":true,"mediaCount":1}}"#
-    );
-    assert!(decode::<MediaChunkResponse>(valid.as_bytes()).is_ok());
-    let drifted = [
-        valid.replace(
-            r#""mediaCount":1"#,
-            r#""mediaCount":1,"path":"/private/cache""#,
-        ),
-        valid.replace(r#","mediaCount":1"#, ""),
-        valid.replace(r#""mediaCount":1"#, r#""mediaCount":1,"mediaCount":1"#),
-        format!("{valid}{{}}"),
-        valid.replace(r#""eof":true"#, r#""eof":null"#),
-        valid.replace("mediaCount", "MediaCount"),
-    ];
-    for body in drifted {
-        assert!(
-            decode::<MediaChunkResponse>(body.as_bytes()).is_err(),
-            "{body}"
-        );
-    }
 }

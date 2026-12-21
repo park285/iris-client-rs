@@ -483,9 +483,11 @@ impl Client {
         let normalized = media::normalize_request(Cow::Borrowed(request))
             .map_err(|error| error.context("validate media chunk request"))?;
         let call = Call::json(media::PATH_MEDIA_CHUNK, normalized.as_ref(), true)?;
-        let response: MediaChunkResponse = self
+        let limit = usize::try_from(normalized.length())
+            .map_err(|_| Error::invalid_input("invalid media length"))?;
+        let response = self
             .inner
-            .request_strict(&call)
+            .request_media(&call, limit)
             .await
             .map_err(|error| error.context("fetch iris media chunk"))?;
         media::validate_response(&response, &normalized)
