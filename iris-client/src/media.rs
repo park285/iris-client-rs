@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use bytes::Bytes;
 use http::HeaderMap;
-use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use serde::Deserialize;
 
 use crate::error::Error;
@@ -144,10 +144,21 @@ struct ChunkMetadata {
     media_count: i64,
 }
 
-pub fn decode_response(
-    headers: &HeaderMap,
-    chunk: Bytes,
-) -> Result<MediaChunkResponse, Error> {
+fn check_content_length(headers: &HeaderMap, actual: usize) -> Result<(), Error> {
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(length) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some()
+        || !length.as_bytes().iter().all(u8::is_ascii_digit)
+        || length.to_str().ok().and_then(|s| s.parse::<usize>().ok()) != Some(actual)
+    {
+        return Err(Error::invalid_input("invalid media Content-Length"));
+    }
+    Ok(())
+}
+
+pub fn decode_response(headers: &HeaderMap, chunk: Bytes) -> Result<MediaChunkResponse, Error> {
     let mut types = headers.get_all(CONTENT_TYPE).iter();
     let mut metadata = headers.get_all("x-iris-media").iter();
     let Some(value) = metadata.next() else {
@@ -164,6 +175,7 @@ pub fn decode_response(
     {
         return Err(Error::invalid_input("invalid media response headers"));
     }
+    check_content_length(headers, chunk.len())?;
     let meta: ChunkMetadata = crate::json::decode(value.as_bytes())?;
     Ok(MediaChunkResponse {
         chunk,

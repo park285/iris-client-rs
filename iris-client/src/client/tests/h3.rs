@@ -156,6 +156,41 @@ async fn ping_reaches_a_local_h3_server_through_the_guard() {
     assert!(!requests[0].has_signing_headers());
 }
 
+#[tokio::test]
+async fn media_content_length_must_match_the_bytes_received_over_h3() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            let reply = success_for(&turn.request);
+            match turn.attempt {
+                1 => reply.header(http::header::CONTENT_LENGTH, "3"),
+                2 => reply.header(http::header::CONTENT_LENGTH, "1"),
+                3 => reply.header(http::header::CONTENT_LENGTH, "2"),
+                _ => reply,
+            }
+        })
+    });
+    let client = server.client();
+    let request = super::queries::media_request("message-1");
+    for _ in 0..2 {
+        let error = client
+            .fetch_media_chunk(&request)
+            .await
+            .expect_err("wrong length");
+        assert!(chain_text(&error).contains("Content-Length"), "{error}");
+    }
+    for _ in 0..2 {
+        let chunk = client
+            .fetch_media_chunk(&request)
+            .await
+            .expect("complete body");
+        assert_eq!(chunk.chunk.as_ref(), [0, 255]);
+        assert!(chunk.eof);
+    }
+    assert_eq!(server.attempts(), 4);
+}
+
 fn rotating_h3(turn: &Turn) -> Reply {
     if turn.request.is_discovery() {
         return Reply::epoch(if turn.discovery == 1 {

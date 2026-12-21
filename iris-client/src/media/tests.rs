@@ -4,7 +4,7 @@ use super::{decode_response, normalize_request, validate_response};
 use crate::error::chain_text;
 use crate::types::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
 use bytes::Bytes;
-use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
 
 fn base_builder() -> MediaChunkRequestBuilder {
@@ -229,16 +229,27 @@ fn media_response_requires_exactly_one_strict_metadata_header_and_raw_bytes() {
         );
     }
     headers.insert("x-iris-media", HeaderValue::from_str(&valid).unwrap());
-    assert_eq!(decode_response(&headers, body.clone()).unwrap(), response());
+    check_declared_length(&mut headers, &body);
     for (key, value) in [
         ("x-iris-media", valid.as_str()),
         (CONTENT_TYPE.as_str(), "application/octet-stream"),
         (CONTENT_ENCODING.as_str(), "gzip"),
+        (CONTENT_LENGTH.as_str(), "2"),
     ] {
         let mut repeated = headers.clone();
         repeated.append(key, HeaderValue::from_str(value).unwrap());
         assert!(decode_response(&repeated, body.clone()).is_err());
     }
+}
+
+fn check_declared_length(headers: &mut HeaderMap, body: &Bytes) {
+    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
+    for invalid in ["", "1", "3", "+2", "2, 2", "18446744073709551616"] {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static(invalid));
+        assert!(decode_response(headers, body.clone()).is_err(), "{invalid}");
+    }
+    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2"));
+    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
 }
 
 #[test]
