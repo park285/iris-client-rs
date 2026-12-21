@@ -81,22 +81,6 @@ impl HttpError {
     pub(crate) fn is_epoch_mismatch(&self) -> bool {
         self.status == 401 && self.code() == Some(AUTH_EPOCH_MISMATCH_CODE)
     }
-
-    pub(crate) fn is_retryable(&self) -> bool {
-        self.is_epoch_mismatch() || self.status >= 500 || self.status == 429
-    }
-
-    pub(crate) fn is_permanent(&self) -> bool {
-        !self.is_epoch_mismatch() && (400..500).contains(&self.status) && self.status != 429
-    }
-
-    pub(crate) fn is_auth_failed(&self) -> bool {
-        !self.is_epoch_mismatch() && (self.status == 401 || self.status == 403)
-    }
-
-    pub(crate) const fn is_rate_limited(&self) -> bool {
-        self.status == 429
-    }
 }
 
 impl fmt::Display for HttpError {

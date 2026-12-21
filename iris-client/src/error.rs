@@ -160,22 +160,14 @@ fn http_flags(error: &HttpError) -> Flags {
     if error.is_epoch_mismatch() {
         return Flags::RETRYABLE.union(Flags::NOT_SENT);
     }
-    let mut flags = Flags::EMPTY;
-    if error.is_retryable() {
-        flags = flags.union(Flags::RETRYABLE);
-    } else {
-        flags = flags.union(Flags::BLOCKS_RETRY);
+    let permanent = Flags::PERMANENT.union(Flags::BLOCKS_RETRY);
+    match error.status() {
+        401 | 403 => permanent.union(Flags::AUTH_FAILED),
+        429 => Flags::RETRYABLE.union(Flags::RATE_LIMITED),
+        400..=499 => permanent,
+        500.. => Flags::RETRYABLE,
+        _ => Flags::BLOCKS_RETRY,
     }
-    if error.is_permanent() {
-        flags = flags.union(Flags::PERMANENT);
-    }
-    if error.is_auth_failed() {
-        flags = flags.union(Flags::AUTH_FAILED);
-    }
-    if error.is_rate_limited() {
-        flags = flags.union(Flags::RATE_LIMITED);
-    }
-    flags
 }
 
 fn transport_flags(error: &TransportError) -> Flags {
