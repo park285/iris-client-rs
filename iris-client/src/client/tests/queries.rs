@@ -201,6 +201,7 @@ async fn media_chunk_posts_a_signed_trimmed_request() {
         .await
         .expect("chunk");
     assert_eq!((response.total_length, response.media_count), (2, 1));
+    assert_eq!(response.chunk.as_ref(), &[0, 0xff]);
     let request = &server.protected()[0];
     assert_eq!(
         (request.method.clone(), request.target.as_str()),

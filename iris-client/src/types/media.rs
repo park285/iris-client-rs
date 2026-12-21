@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use bytes::Bytes;
+use serde::Serialize;
 
 use crate::error::Error;
 use crate::media;
@@ -227,11 +228,10 @@ impl MediaChunkRequestBuilder {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MediaChunkResponse {
-    pub chunk_base64: String,
+    pub chunk: Bytes,
     pub total_length: i64,
     pub mime_type: String,
     pub sha256: String,

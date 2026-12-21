@@ -493,14 +493,20 @@ where
     .await
 }
 
-const MEDIA_CHUNK: &str = r#"{"chunkBase64":"AAE=","totalLength":2,"mimeType":"image/png","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","eof":true,"mediaCount":1}"#;
+const MEDIA_METADATA: &str = r#"{"totalLength":2,"mimeType":"image/png","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","eof":true,"mediaCount":1}"#;
+
+pub fn media_reply(body: impl Into<Bytes>) -> Reply {
+    Reply::text(200, body)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(HeaderName::from_static("x-iris-media"), MEDIA_METADATA)
+}
 
 pub fn success_for(request: &Recorded) -> Reply {
     let path = request.path();
     let body = if path.ends_with("/rooms") {
         r#"{"rooms":[]}"#
     } else if path.ends_with("/media/chunk") {
-        MEDIA_CHUNK
+        return media_reply(Bytes::from_static(&[0, 0xff]));
     } else if path.ends_with("/query/recent-messages") {
         r#"{"chatId":42,"messages":[]}"#
     } else {

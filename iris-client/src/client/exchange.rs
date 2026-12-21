@@ -24,7 +24,6 @@ use crate::json::{self, ValueScanner, is_space};
 use crate::transport::{Body, Incoming, Outgoing, bounded};
 
 pub const TYPED_RESPONSE_MAX_BYTES: usize = 16 << 20;
-pub const STRICT_RESPONSE_MAX_BYTES: usize = 1 << 20;
 const RESPONSE_READ_AHEAD_BYTES: usize = 1 << 20;
 const TRAILER_MAX_BYTES: usize = 512;
 const SUCCESS_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -183,24 +182,27 @@ impl Inner {
         self.decode_typed(incoming, call, deadline).await
     }
 
-    pub(super) async fn request_strict<T: DeserializeOwned>(
+    pub(super) async fn request_media(
         &self,
         call: &Call<'_>,
-    ) -> Result<T, Error> {
+        limit: usize,
+    ) -> Result<crate::types::MediaChunkResponse, Error> {
         let deadline = Instant::now() + self.timeout;
         let mut incoming = self.exchange(call, deadline).await?;
+        if incoming.status != 200 {
+            return Err(Error::invalid_input("expected a 200 media response"));
+        }
         let context = || format!("decode {} response", redacted_url(call.path));
-        let payload = read_capped(&mut incoming.body, deadline, STRICT_RESPONSE_MAX_BYTES)
+        let payload = read_capped(&mut incoming.body, deadline, limit)
             .await
             .map_err(|error| match error {
-                ReadError::TooLarge { .. } => {
-                    Error::from_kind(too_large(STRICT_RESPONSE_MAX_BYTES)).context(context())
-                }
+                ReadError::TooLarge { .. } => Error::from_kind(too_large(limit)).context(context()),
                 ReadError::Body(error) => {
                     unknown_outcome(call, error.context("read body").context(context()))
                 }
             })?;
-        json::decode(&payload).map_err(|error| error.context(context()))
+        crate::media::decode_response(&incoming.headers, payload)
+            .map_err(|error| error.context(context()))
     }
 }
 

@@ -12,7 +12,6 @@ publish = true
 
 [workspace.dependencies]
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
-base64ct = { version = "1.8.3", features = ["alloc"] }
 bytes = "1.12.2"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"

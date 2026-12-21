@@ -3,7 +3,10 @@ mod tests;
 
 use std::borrow::Cow;
 
-use base64ct::{Base64, Encoding};
+use bytes::Bytes;
+use http::HeaderMap;
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use serde::Deserialize;
 
 use crate::error::Error;
 use crate::mime;
@@ -14,7 +17,6 @@ pub const PATH_MEDIA_CHUNK: &str = "/media/chunk";
 const MEDIA_MAX_INDEX: i64 = 9;
 const MEDIA_MAX_COUNT: i64 = MEDIA_MAX_INDEX + 1;
 const MEDIA_MAX_CHUNK_BYTES: i64 = 512 * 1024;
-const BASE64_SCAN_BLOCK: usize = 4 * 1024;
 const MEDIA_MAX_TOTAL_BYTES: i64 = 30 * 1024 * 1024;
 
 fn positive_decimal(label: &str, value: &str) -> Result<(), Error> {
@@ -132,41 +134,45 @@ fn validate_metadata(response: &MediaChunkResponse, media_index: i64) -> Result<
     Ok(())
 }
 
-fn canonical_base64_length(encoded: &[u8]) -> Option<usize> {
-    if encoded.is_empty() {
-        return Some(0);
-    }
-    let (prefix, tail) = encoded.split_last_chunk::<4>()?;
-    if !prefix.len().is_multiple_of(4) {
-        return None;
-    }
-    let valid_prefix = prefix.chunks(BASE64_SCAN_BLOCK).all(|block| {
-        block.iter().fold(true, |valid, byte| {
-            valid & (byte.is_ascii_alphanumeric() | matches!(byte, b'+' | b'/'))
-        })
-    });
-    if !valid_prefix {
-        return None;
-    }
-    let last = Base64::decode(tail, &mut [0; 3]).ok()?.len();
-    Some(prefix.len() / 4 * 3 + last)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChunkMetadata {
+    total_length: i64,
+    mime_type: String,
+    sha256: String,
+    eof: bool,
+    media_count: i64,
 }
 
-fn checked_chunk_length(chunk: &str, requested: i64) -> Result<i64, Error> {
-    let max_encoded = (requested + 2) / 3 * 4;
-    if i64::try_from(chunk.len()).unwrap_or(i64::MAX) > max_encoded {
-        return Err(Error::invalid_input("chunkBase64 exceeds requested length"));
+pub fn decode_response(
+    headers: &HeaderMap,
+    chunk: Bytes,
+) -> Result<MediaChunkResponse, Error> {
+    let mut types = headers.get_all(CONTENT_TYPE).iter();
+    let mut metadata = headers.get_all("x-iris-media").iter();
+    let Some(value) = metadata.next() else {
+        return Err(Error::invalid_input("missing media metadata"));
+    };
+    if !types.next().is_some_and(|value| {
+        value
+            .as_bytes()
+            .eq_ignore_ascii_case(b"application/octet-stream")
+    }) || types.next().is_some()
+        || headers.contains_key(CONTENT_ENCODING)
+        || metadata.next().is_some()
+        || value.len() > 1024
+    {
+        return Err(Error::invalid_input("invalid media response headers"));
     }
-    let invalid = || Error::invalid_input("chunkBase64 must be canonical base64");
-    let length = canonical_base64_length(chunk.as_bytes())
-        .and_then(|length| i64::try_from(length).ok())
-        .ok_or_else(invalid)?;
-    if length < 1 || length > requested {
-        return Err(Error::invalid_input(format!(
-            "decoded chunk length must be between 1 and {requested}, got {length}"
-        )));
-    }
-    Ok(length)
+    let meta: ChunkMetadata = crate::json::decode(value.as_bytes())?;
+    Ok(MediaChunkResponse {
+        chunk,
+        total_length: meta.total_length,
+        mime_type: meta.mime_type,
+        sha256: meta.sha256,
+        eof: meta.eof,
+        media_count: meta.media_count,
+    })
 }
 
 fn validate_range(
@@ -202,7 +208,12 @@ pub fn validate_response(
 ) -> Result<(), Error> {
     validate_metadata(response, request.media_index())
         .map_err(|error| error.context("validate metadata"))?;
-    let length = checked_chunk_length(&response.chunk_base64, request.length())
-        .map_err(|error| error.context("decode chunk"))?;
+    let length = i64::try_from(response.chunk.len()).unwrap_or(i64::MAX);
+    if !(1..=request.length()).contains(&length) {
+        return Err(Error::invalid_input(format!(
+            "chunk length must be between 1 and {}, got {length}",
+            request.length()
+        )));
+    }
     validate_range(response, request, length)
 }
