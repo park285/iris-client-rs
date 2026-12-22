@@ -12,11 +12,6 @@ use crate::types::{
     ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, TextOptions,
 };
 
-const MSG_TYPE_TEXT: &str = "text";
-const MSG_TYPE_RICH_TEXT: &str = "richtext";
-const MSG_TYPE_IMAGE: &str = "image";
-const MSG_TYPE_IMAGE_MULTIPLE: &str = "image_multiple";
-const MSG_TYPE_FILE: &str = "file";
 const ALLOWED_MEDIA_TYPES: [&str; 5] = [
     MIME_IMAGE_PNG,
     "image/jpeg",
@@ -166,18 +161,14 @@ struct TextReply<'a> {
 }
 
 impl<'a> TextReply<'a> {
-    const fn text(room: &'a str, data: &'a str, mentions: &'a [ReplyMention]) -> Self {
+    const fn new(
+        kind: &'a str,
+        room: &'a str,
+        data: &'a str,
+        mentions: &'a [ReplyMention],
+    ) -> Self {
         Self {
-            kind: MSG_TYPE_TEXT,
-            room,
-            data,
-            mentions,
-        }
-    }
-
-    const fn rich_text(room: &'a str, data: &'a str, mentions: &'a [ReplyMention]) -> Self {
-        Self {
-            kind: MSG_TYPE_RICH_TEXT,
+            kind,
             room,
             data,
             mentions,
@@ -192,19 +183,15 @@ struct ImageRequest<'a> {
 }
 
 impl<'a> ImageRequest<'a> {
-    const fn single(images: &'a [Bytes], explicit: Option<&'a MediaContentType>) -> Self {
+    const fn new(
+        kind: &'a str,
+        images: &'a [Bytes],
+        explicit: Option<&'a MediaContentType>,
+    ) -> Self {
         Self {
-            kind: MSG_TYPE_IMAGE,
+            kind,
             images,
             explicit,
-        }
-    }
-
-    const fn multiple(images: &'a [Bytes]) -> Self {
-        Self {
-            kind: MSG_TYPE_IMAGE_MULTIPLE,
-            images,
-            explicit: None,
         }
     }
 }
@@ -224,25 +211,26 @@ impl Client {
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
         self.inner.check_open()?;
+        let kind = payload.kind_str();
         match payload {
             ReplyPayload::Text { text, mentions } => self
-                .send_text(&TextReply::text(room, text, mentions), meta)
+                .send_text(&TextReply::new(kind, room, text, mentions), meta)
                 .await
                 .map_err(|error| error.context("send iris reply")),
             ReplyPayload::RichText { markdown, mentions } => self
-                .send_text(&TextReply::rich_text(room, markdown, mentions), meta)
+                .send_text(&TextReply::new(kind, room, markdown, mentions), meta)
                 .await
                 .map_err(|error| error.context("send iris reply-richtext")),
             ReplyPayload::Image { data, content_type } => self
                 .send_images(
                     room,
-                    &ImageRequest::single(&[data], content_type.as_ref()),
+                    &ImageRequest::new(kind, &[data], content_type.as_ref()),
                     meta,
                 )
                 .await
                 .map_err(|error| error.context("send iris image")),
             ReplyPayload::MultipleImages { images } => self
-                .send_images(room, &ImageRequest::multiple(images), meta)
+                .send_images(room, &ImageRequest::new(kind, images, None), meta)
                 .await
                 .map_err(|error| error.context("send iris multiple images")),
             ReplyPayload::File { file } => self
@@ -391,7 +379,7 @@ impl Client {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let metadata = MediaMetadata {
             client_request_id: checked.client_request_id,
-            kind: MSG_TYPE_FILE,
+            kind: ReplyPayload::file(file).kind_str(),
             room,
             thread_id: checked.thread_id,
             images: None,

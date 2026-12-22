@@ -199,6 +199,10 @@ fn reply_status_snapshot_decodes_typed_state_and_optional_detail() {
 fn assert_known_reply_states_decode() {
     let queued: ReplyStatusSnapshot = decode(br#"{"state":"queued"}"#).expect("queued");
     assert_eq!(queued.state, ReplyState::Queued);
+    let preparing: ReplyStatusSnapshot = decode(br#"{"state":"preparing"}"#).expect("preparing");
+    assert_eq!(preparing.state, ReplyState::InFlight);
+    let prepared: ReplyStatusSnapshot = decode(br#"{"state":"prepared"}"#).expect("prepared");
+    assert_eq!(prepared.state, ReplyState::InFlight);
     let sending: ReplyStatusSnapshot = decode(br#"{"state":"sending"}"#).expect("sending");
     assert_eq!(sending.state, ReplyState::InFlight);
     let failed: ReplyStatusSnapshot = decode(br#"{"state":"failed"}"#).expect("failed");
