@@ -443,13 +443,7 @@ impl From<&str> for ReplyState {
 
 impl From<String> for ReplyState {
     fn from(value: String) -> Self {
-        match value.as_str() {
-            "queued" => Self::Queued,
-            "preparing" | "prepared" | "sending" => Self::InFlight,
-            "handoff_completed" => Self::HandoffCompleted,
-            "failed" => Self::Failed,
-            _ => Self::Unknown(value),
-        }
+        Self::from(value.as_str())
     }
 }
 
