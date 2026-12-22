@@ -143,6 +143,80 @@ fn value_scanner_counts_text_only_frames_and_split_escapes() {
     }
 }
 
+const BLOCK_EDGE_OFFSETS: [usize; 9] = [0, 1, 14, 15, 16, 17, 31, 32, 33];
+
+fn assert_end_of_value(value: &str) {
+    assert!(validate_bytes(value.as_bytes()).is_ok(), "{value}");
+    let input = format!("{value} ]}}\"{}", "z".repeat(40)).into_bytes();
+    assert_eq!(scan(&[&input]), Some(value.len()), "{value}");
+    for cut in 0..=input.len() {
+        assert_eq!(
+            scan(&[&input[..cut], &input[cut..]]),
+            Some(value.len()),
+            "cut {cut} of {value}"
+        );
+    }
+}
+
+fn assert_end_around_text(text: &str) {
+    assert_end_of_value(&format!(r#""{text}""#));
+    assert_end_of_value(&format!(r#"["{text}"]"#));
+    assert_end_of_value(&format!(r#"{{"key":"{text}","n":[1]}}"#));
+}
+
+#[test]
+fn value_scanner_finds_closing_quotes_at_block_edges() {
+    for offset in BLOCK_EDGE_OFFSETS {
+        assert_end_around_text(&"x".repeat(offset));
+    }
+}
+
+#[test]
+fn value_scanner_skips_escapes_at_block_edges() {
+    for offset in BLOCK_EDGE_OFFSETS {
+        let plain = "x".repeat(offset);
+        for escape in [r#"\""#, r"\\", r#"\\\""#, r"\n"] {
+            assert_end_around_text(&format!("{plain}{escape}"));
+            assert_end_around_text(&format!("{plain}{escape}]}}"));
+        }
+    }
+}
+
+#[test]
+fn value_scanner_resumes_after_a_split_escape() {
+    let trailing = [b' '; 32];
+    assert_eq!(scan(&[br#"["a\"#, br#""]"]"#, &trailing]), Some(8));
+    assert_eq!(scan(&[br#"["a\"#, br#"\"]"#, &trailing]), Some(7));
+    assert_eq!(
+        scan(&[br#"["0123456789abc\"#, br#""]", "0123456789"]"#, &trailing]),
+        Some(34)
+    );
+    assert_eq!(
+        scan(&[br#"["0123456789abc\"#, br#"\", "0123456789"]"#, &trailing]),
+        Some(33)
+    );
+}
+
+#[test]
+fn value_scanner_ignores_brackets_inside_nested_text() {
+    assert_end_of_value(r#"{"a":[{"}]":"]}{["},["\"]]}}",[[],{}]]],"b":{"[{":{"c":"[[{{"}}}"#);
+    assert_end_of_value(r#"[[[["[[[[[[[[[[[[[[[[[[[["]]],{"{{{{{{{{{{{{{{{{{{{{":"}}}}"}]"#);
+}
+
+#[test]
+fn value_scanner_ends_top_level_text_at_its_closing_quote() {
+    assert_end_of_value(r#""""#);
+    assert_end_of_value(r#""{[top-level \"text\"]} \\""#);
+    assert_end_of_value(r#""한글 [응답] {본문} \ud83d\ude03 끝""#);
+}
+
+#[test]
+fn value_scanner_ends_top_level_scalars_before_the_next_delimiter() {
+    assert_end_of_value("12345");
+    assert_end_of_value("  true");
+    assert_end_of_value("1234567890123456789012345678901234567890");
+}
+
 #[test]
 fn value_scanner_leaves_string_validation_to_the_decoder() {
     for input in [

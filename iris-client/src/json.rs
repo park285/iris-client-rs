@@ -59,6 +59,23 @@ pub const fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "short-circuit operators keep marker_mask from being vectorized"
+)]
+const fn is_marker(byte: u8) -> bool {
+    let brace = byte | (b'{' ^ b'[');
+    (byte == b'"') | (byte == b'\\') | (brace == b'{') | (brace == b'}')
+}
+
+fn marker_mask(block: &[u8; 16]) -> u16 {
+    let mut markers = 0;
+    for (offset, &byte) in block.iter().enumerate() {
+        markers |= u16::from(is_marker(byte)) << offset;
+    }
+    markers
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
@@ -78,18 +95,41 @@ pub struct ValueScanner {
 
 impl ValueScanner {
     pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
-        let frame_end = self.position + bytes.len();
-        let mut remaining = bytes.iter().copied();
+        let mut remaining = bytes;
         loop {
-            let next = match self.mode {
-                Mode::Text => remaining.find(|&byte| matches!(byte, b'"' | b'\\')),
-                _ => remaining.next(),
+            let (end, rest) = if matches!(self.mode, Mode::Structure | Mode::Text)
+                && let Some((block, rest)) = remaining.split_first_chunk()
+            {
+                (self.feed_block(block), rest)
+            } else {
+                let (&byte, rest) = remaining.split_first()?;
+                self.position += 1;
+                (self.step(byte), rest)
             };
-            self.position = frame_end - remaining.len();
-            if let Some(end) = self.step(next?) {
+            if end.is_some() {
+                return end;
+            }
+            remaining = rest;
+        }
+    }
+
+    fn feed_block(&mut self, block: &[u8; 16]) -> Option<usize> {
+        let start = self.position;
+        let mut markers = marker_mask(block);
+        while markers != 0 {
+            let offset = markers.trailing_zeros() as usize;
+            self.position = start + offset + 1;
+            if let Some(end) = self.step(block[offset]) {
                 return Some(end);
             }
+            markers &= markers - 1;
+            if self.mode == Mode::Escape {
+                let escaped_byte = 0b10 << offset;
+                markers |= escaped_byte;
+            }
         }
+        self.position = start + block.len();
+        None
     }
 
     fn step(&mut self, byte: u8) -> Option<usize> {
