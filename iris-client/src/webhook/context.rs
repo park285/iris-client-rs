@@ -31,17 +31,14 @@ struct SemanticHeader {
     schema_version: Option<i64>,
 }
 
-fn semantic_header(payload: &EventPayload) -> SemanticHeader {
-    json::decode_validated(payload.raw()).unwrap_or_default()
-}
-
 impl MessageContext {
     pub fn new(message: &Message) -> Self {
-        let header = message
+        let header: SemanticHeader = message
             .json
             .event_payload
             .as_ref()
-            .map_or_default(semantic_header);
+            .and_then(|payload| json::decode_validated(payload.raw()).ok())
+            .unwrap_or_default();
         Self {
             route: message.json.route.trim().to_owned(),
             room_id: message.room.trim().to_owned(),

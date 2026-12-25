@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 
 select_rust_scope() {
-  local base="$1" head="$2" path
-  local changed=()
-  mapfile -d '' -t changed < <(git diff --no-ext-diff --no-renames --name-only -z "$base" "$head" --) || return
-  wait "$!" || return
-  for path in "${changed[@]}"; do
-    case "$path" in
-      README.md | CHANGELOG.md | AGENTS.md | LICENSE | docs/*.md) continue ;;
-    esac
+  if git diff --quiet --no-ext-diff --no-renames "$1" "$2" -- . \
+    ':(exclude,glob)[R]EADME.md' ':(exclude,glob)[C]HANGELOG.md' \
+    ':(exclude,glob)[A]GENTS.md' ':(exclude,glob)[L]ICENSE' ':(exclude,glob)docs/**/*.md'; then
+    printf 'none\n'
+  else
+    [[ $? == 1 ]] || return 1
     printf 'all\n'
-    return
-  done
-  printf 'none\n'
+  fi
 }

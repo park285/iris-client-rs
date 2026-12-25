@@ -134,57 +134,37 @@ impl ValueScanner {
 
     fn step(&mut self, byte: u8) -> Option<usize> {
         match self.mode {
-            Mode::Leading => {
-                self.start(byte);
-                None
-            }
-            Mode::Scalar => {
-                (is_space(byte) || b"{}[],:\"".contains(&byte)).then_some(self.position - 1)
-            }
-            Mode::Structure => self.step_structure(byte),
-            Mode::Text => self.step_text(byte),
-            Mode::Escape => {
-                self.mode = Mode::Text;
-                None
-            }
-        }
-    }
-
-    const fn start(&mut self, byte: u8) {
-        if is_space(byte) {
-            return;
-        }
-        self.mode = match byte {
-            b'{' | b'[' => {
-                self.depth = 1;
-                Mode::Structure
-            }
-            b'"' => Mode::Text,
-            _ => Mode::Scalar,
-        };
-    }
-
-    const fn step_structure(&mut self, byte: u8) -> Option<usize> {
-        match byte {
-            b'"' => self.mode = Mode::Text,
-            b'{' | b'[' => self.depth += 1,
-            b'}' | b']' => {
-                self.depth = self.depth.saturating_sub(1);
-                if self.depth == 0 {
-                    return Some(self.position);
+            Mode::Leading => match byte {
+                b'{' | b'[' => {
+                    self.depth = 1;
+                    self.mode = Mode::Structure;
                 }
+                b'"' => self.mode = Mode::Text,
+                _ if is_space(byte) => {}
+                _ => self.mode = Mode::Scalar,
+            },
+            Mode::Scalar => {
+                return (is_space(byte) || b"{}[],:\"".contains(&byte))
+                    .then_some(self.position - 1);
             }
-            _ => {}
-        }
-        None
-    }
-
-    const fn step_text(&mut self, byte: u8) -> Option<usize> {
-        match byte {
-            b'\\' => self.mode = Mode::Escape,
-            b'"' if self.depth == 0 => return Some(self.position),
-            b'"' => self.mode = Mode::Structure,
-            _ => {}
+            Mode::Structure => match byte {
+                b'"' => self.mode = Mode::Text,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(self.position);
+                    }
+                }
+                _ => {}
+            },
+            Mode::Text => match byte {
+                b'\\' => self.mode = Mode::Escape,
+                b'"' if self.depth == 0 => return Some(self.position),
+                b'"' => self.mode = Mode::Structure,
+                _ => {}
+            },
+            Mode::Escape => self.mode = Mode::Text,
         }
         None
     }

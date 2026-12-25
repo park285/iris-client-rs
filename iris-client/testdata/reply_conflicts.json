@@ -1,0 +1,6 @@
+{
+  "status": 409,
+  "payloadMismatch": "CLIENT_REQUEST_ID_PAYLOAD_MISMATCH",
+  "previousFailed": "CLIENT_REQUEST_ID_FAILED",
+  "outcomeUnknown": "CLIENT_REQUEST_ID_OUTCOME_UNKNOWN"
+}

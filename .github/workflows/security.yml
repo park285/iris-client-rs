@@ -26,14 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        run: |
-          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          if [[ -z "${channel}" ]]; then
-            echo "rust-toolchain.toml channel not found" >&2
-            exit 1
-          fi
-          rustup toolchain install "${channel}" --component rustfmt --component clippy --profile minimal
-          rustup default "${channel}"
+        run: rustup toolchain install --no-self-update
 
       - name: Install pinned Rust audit tools
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
