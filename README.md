@@ -35,7 +35,7 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 
 [외부 크레이트 테스트](iris-client/tests/request_send.rs)는 방 조회, 답장 상태 조회와 메시지 전송의 `Future`가 `Send`를 충족하는지 확인합니다. 테스트에만 더 낮은 재귀 한도를 적용해 하위 전송 구현의 복잡도가 호출자의 타입 검사에 미치는 영향을 점검합니다.
 
-[요청 서명](iris-client/testdata/iris_auth_vectors.json), [웹훅 v3 서명](iris-client/testdata/webhook_signature_v3_vectors.json), [웹훅 본문](iris-client/testdata/webhook_payload_vectors.json), [답장 접수 보존 기간](iris-client/testdata/reply_admission_retention.json)을 계약 벡터와 대조합니다. 인증 epoch의 동시 갱신과 재발급 횟수는 Rust 테스트와 형식 검증에서 다룹니다. 응답 크기 경계는 Rust 테스트로 확인합니다.
+[요청 서명](iris-client/testdata/iris_auth_vectors.json), [웹훅 v3 서명](iris-client/testdata/webhook_signature_v3_vectors.json), [웹훅 본문](iris-client/testdata/webhook_payload_vectors.json), [답장 접수 보존 기간](iris-client/testdata/reply_admission_retention.json)을 계약 벡터와 대조합니다. [답장 충돌 응답](iris-client/testdata/reply_conflicts.json)은 로컬 서버에서 받아 오류 코드가 보존되고 인계 전 실패에만 재발급이 허용되는지 확인합니다. 인증 epoch의 동시 갱신과 재발급 횟수는 Rust 테스트와 형식 검증에서 다룹니다. 응답 크기 경계는 Rust 테스트로 확인합니다.
 
 보호 요청의 인증 epoch가 일치하지 않으면 사용한 값과 현재 캐시가 같은 경우에만 캐시를 비웁니다. 같은 호출에서 한 번까지 원래 본문과 기한으로 다시 서명합니다. 두 번째 불일치도 캐시에서 사용한 값을 지우고 오류를 반환합니다. API 서명은 디코딩한 쿼리 키의 중복을 거부합니다. 웹훅은 중복을 보존하고 인코딩한 키와 값 순으로 정렬합니다.
 
@@ -68,7 +68,7 @@ bash scripts/ci/verify-tools.sh formal --require tla/ClientEpochRefresh --requir
 
 형식 검증은 [epoch 갱신](verification/tla/ClientEpochRefresh/COVERAGE.md), [종료 경합](verification/tla/ClientShutdown/COVERAGE.md), [답장 재발급](verification/lean/ReplyReissue/COVERAGE.md)을 다룹니다. 각 문서에 가정과 대조 시험을 기록했습니다.
 
-`make rust`는 `cargo fmt` 확인, clippy 게이트, `cargo test --workspace --locked`를 실행합니다. `make rust-audit`는 `cargo audit`와 `cargo deny`를 실행합니다. PR과 깨끗한 로컬 pre-push는 안내 문서만 변경된 경우 Rust 작업을 생략합니다. SDK 소스·시험 데이터·공통 설정이 섞인 변경과 전체 실행은 작업공간 전체를 검사합니다.
+`make rust`는 `cargo fmt` 확인, 기본·전체 기능별 `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`를 실행합니다. `make rust-audit`는 `cargo audit`와 `cargo deny`를 실행합니다. PR과 깨끗한 로컬 pre-push는 안내 문서만 변경된 경우 Rust 작업을 생략합니다. SDK 소스·시험 데이터·공통 설정이 섞인 변경과 전체 실행은 작업공간 전체를 검사합니다.
 
 ## 라이선스
 
