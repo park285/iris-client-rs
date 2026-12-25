@@ -155,53 +155,53 @@ async fn error_responses_carry_operation_context() {
     }
 }
 
-static ADMISSION_ANSWERS: [(Answer, &str); 4] = [
-    (
-        || {
-            Reply::json(
-                409,
-                r#"{"message":"conflict","code":"CLIENT_REQUEST_ID_FAILED"}"#,
-            )
-        },
-        HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED,
-    ),
-    (
-        || {
-            Reply::json(
-                409,
-                r#"{"message":"conflict","code":"CLIENT_REQUEST_ID_OUTCOME_UNKNOWN"}"#,
-            )
-        },
-        HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    ),
-    (
-        || {
-            Reply::json(
-                409,
-                r#"{"message":"conflict","code":"CLIENT_REQUEST_ID_PAYLOAD_MISMATCH"}"#,
-            )
-        },
-        HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH,
-    ),
-    (
-        || {
-            Reply::json(
-                409,
-                r#"{"message":"conflict","code":"CLIENT_REQUEST_ID_ALREADY_EXISTS"}"#,
-            )
-        },
-        HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
-    ),
-];
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplyConflicts<'a> {
+    status: u16,
+    previous_failed: &'a str,
+    outcome_unknown: &'a str,
+    payload_mismatch: &'a str,
+}
 
 #[tokio::test]
 async fn admission_conflicts_keep_their_code() {
-    for (answer, code) in ADMISSION_ANSWERS {
-        let server = serve_protected(move |_| async move { answer() }).await;
+    let contract: ReplyConflicts<'static> =
+        serde_json::from_str(include_str!("../../../testdata/reply_conflicts.json"))
+            .expect("reply conflict contract");
+    let status = contract.status;
+    for (wire, code, reissue) in [
+        (
+            contract.previous_failed,
+            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED,
+            true,
+        ),
+        (
+            contract.outcome_unknown,
+            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
+            false,
+        ),
+        (
+            contract.payload_mismatch,
+            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH,
+            false,
+        ),
+        (
+            "CLIENT_REQUEST_ID_ALREADY_EXISTS",
+            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
+            false,
+        ),
+    ] {
+        let server = serve_protected(move |_| async move {
+            let body = serde_json::json!({"message": "conflict", "code": wire});
+            Reply::json(status, body.to_string())
+        })
+        .await;
         let error = send(&server, &keyed()).await.expect_err("conflict");
         assert_eq!(error.http_error_code(), Some(code));
         assert!(!error.is_transport(), "{error}");
         assert_eq!(error.http_error().map(HttpError::status), Some(409));
+        assert_eq!(error.is_pre_handoff_client_request_id_conflict(), reissue);
         assert_eq!(server.attempts(), 1);
     }
 }

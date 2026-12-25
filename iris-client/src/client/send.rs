@@ -153,56 +153,6 @@ fn image_manifest<'a>(images: &[Bytes], content_types: &[&'a str]) -> Vec<PartSp
         .collect()
 }
 
-struct TextReply<'a> {
-    kind: &'a str,
-    room: &'a str,
-    data: &'a str,
-    mentions: &'a [ReplyMention],
-}
-
-impl<'a> TextReply<'a> {
-    const fn new(
-        kind: &'a str,
-        room: &'a str,
-        data: &'a str,
-        mentions: &'a [ReplyMention],
-    ) -> Self {
-        Self {
-            kind,
-            room,
-            data,
-            mentions,
-        }
-    }
-}
-
-struct ImageRequest<'a> {
-    kind: &'a str,
-    images: &'a [Bytes],
-    explicit: Option<&'a MediaContentType>,
-}
-
-impl<'a> ImageRequest<'a> {
-    const fn new(
-        kind: &'a str,
-        images: &'a [Bytes],
-        explicit: Option<&'a MediaContentType>,
-    ) -> Self {
-        Self {
-            kind,
-            images,
-            explicit,
-        }
-    }
-}
-
-struct ImageBatch<'a> {
-    kind: &'a str,
-    room: &'a str,
-    images: &'a [Bytes],
-    content_types: &'a [&'a str],
-}
-
 impl Client {
     pub async fn send_reply(
         &self,
@@ -214,23 +164,19 @@ impl Client {
         let kind = payload.kind_str();
         match payload {
             ReplyPayload::Text { text, mentions } => self
-                .send_text(&TextReply::new(kind, room, text, mentions), meta)
+                .send_text(kind, room, text, mentions, meta)
                 .await
                 .map_err(|error| error.context("send iris reply")),
             ReplyPayload::RichText { markdown, mentions } => self
-                .send_text(&TextReply::new(kind, room, markdown, mentions), meta)
+                .send_text(kind, room, markdown, mentions, meta)
                 .await
                 .map_err(|error| error.context("send iris reply-richtext")),
             ReplyPayload::Image { data, content_type } => self
-                .send_images(
-                    room,
-                    &ImageRequest::new(kind, &[data], content_type.as_ref()),
-                    meta,
-                )
+                .send_images(kind, room, &[data], content_type.as_ref(), meta)
                 .await
                 .map_err(|error| error.context("send iris image")),
             ReplyPayload::MultipleImages { images } => self
-                .send_images(room, &ImageRequest::new(kind, images, None), meta)
+                .send_images(kind, room, images, None, meta)
                 .await
                 .map_err(|error| error.context("send iris multiple images")),
             ReplyPayload::File { file } => self
@@ -305,17 +251,20 @@ impl Client {
 
     async fn send_text(
         &self,
-        reply: &TextReply<'_>,
+        kind: &str,
+        room: &str,
+        data: &str,
+        mentions: &[ReplyMention],
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let request = ReplyRequest {
             client_request_id: checked.client_request_id,
-            kind: reply.kind,
-            room: reply.room,
-            data: reply.data,
+            kind,
+            room,
+            data,
             thread_id: checked.thread_id,
-            mentions: reply.mentions,
+            mentions,
         };
         let call = Call::json(PATH_REPLY, &request, checked.client_request_id.is_some())?;
         self.inner.request_typed(&call).await
@@ -323,49 +272,30 @@ impl Client {
 
     async fn send_images(
         &self,
+        kind: &str,
         room: &str,
-        request: &ImageRequest<'_>,
+        images: &[Bytes],
+        explicit: Option<&MediaContentType>,
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
-        multipart::validate_images(request.images)
+        multipart::validate_images(images)
             .map_err(|error| error.context("validate image payload"))?;
-        let content_types = detect_image_types(request.images, request.explicit)
+        let content_types = detect_image_types(images, explicit)
             .map_err(|error| error.context("validate image content type"))?;
-        self.post_images(
-            &ImageBatch {
-                kind: request.kind,
-                room,
-                images: request.images,
-                content_types: &content_types,
-            },
-            &checked,
-        )
-        .await
-    }
-
-    async fn post_images(
-        &self,
-        batch: &ImageBatch<'_>,
-        checked: &CheckedMeta<'_>,
-    ) -> Result<ReplyAcceptedResponse, Error> {
         let metadata = MediaMetadata {
             client_request_id: checked.client_request_id,
-            kind: batch.kind,
-            room: batch.room,
+            kind,
+            room,
             thread_id: checked.thread_id,
-            images: Some(image_manifest(batch.images, batch.content_types)),
+            images: Some(image_manifest(images, &content_types)),
             files: None,
         };
         let metadata = serde_json::to_vec(&metadata)
             .map_err(|error| Error::caused(format!("post {PATH_REPLY}: encode metadata"), error))?;
-        let envelope = multipart::image_envelope(
-            &boundary()?,
-            Bytes::from(metadata),
-            batch.images,
-            batch.content_types,
-        )
-        .map_err(|error| error.context("validate multipart envelope"))?;
+        let envelope =
+            multipart::image_envelope(&boundary()?, Bytes::from(metadata), images, &content_types)
+                .map_err(|error| error.context("validate multipart envelope"))?;
         let call = Call::upload(envelope, checked.client_request_id.is_some());
         self.inner.request_typed(&call).await
     }

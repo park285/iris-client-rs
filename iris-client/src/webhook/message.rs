@@ -225,33 +225,25 @@ fn required(value: &str) -> bool {
 }
 
 impl WebhookRequest {
-    fn has_valid_text(&self) -> bool {
+    fn has_valid_fields(&self) -> bool {
         within(&self.text, MAX_TEXT_CHARS)
             && (!self.text.trim().is_empty() || !self.message_type.trim().is_empty())
-    }
-
-    fn has_valid_optionals(&self) -> bool {
-        [
-            &self.sender,
-            &self.route,
-            &self.source_account_id,
-            &self.chat_log_id,
-            &self.room_type,
-            &self.room_link_id,
-            &self.thread_id,
-            &self.message_type,
-        ]
-        .into_iter()
-        .all(|value| within(value, MAX_FIELD_CHARS))
-            && within(&self.origin, MAX_ORIGIN_CHARS)
-            && within(&self.attachment, MAX_ATTACHMENT_CHARS)
-    }
-
-    fn has_valid_fields(&self) -> bool {
-        self.has_valid_text()
             && required(&self.room)
             && required(&self.user_id)
-            && self.has_valid_optionals()
+            && [
+                &self.sender,
+                &self.route,
+                &self.source_account_id,
+                &self.chat_log_id,
+                &self.room_type,
+                &self.room_link_id,
+                &self.thread_id,
+                &self.message_type,
+            ]
+            .into_iter()
+            .all(|value| within(value, MAX_FIELD_CHARS))
+            && within(&self.origin, MAX_ORIGIN_CHARS)
+            && within(&self.attachment, MAX_ATTACHMENT_CHARS)
             && self
                 .event_payload
                 .as_ref()
