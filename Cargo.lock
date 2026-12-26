@@ -429,9 +429,9 @@ dependencies = [
 
 [[package]]
 name = "iris-shared-h3"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8981e553145fa7dd7ec5d85c0681a4abca78c91ff36e142e3b055b14e01a1e7"
+checksum = "51ee45cd7c71c1e198c19280ddd2844fb695650bb721043ab252376cc20482ff"
 dependencies = [
  "bytes",
  "h3",
@@ -452,22 +452,21 @@ dependencies = [
 
 [[package]]
 name = "iris-shared-httputil"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7be5e02910baaa99e655ddf1d99aee1fe865c391e5a0f3c0093a002806497dbe"
+checksum = "8b3da64d830dd90bd1a03302e5d224a53734a240c1a24c6173edce29a2b5018f"
 dependencies = [
  "aws-lc-rs",
  "bytes",
  "http-body",
- "http-body-util",
  "thiserror",
 ]
 
 [[package]]
 name = "iris-shared-jsonv"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8db52c89d46ff89dc2af0c2d481b981410e8eb33c7264c4812b903af37878048"
+checksum = "1b7dadb813457a0dda295fb1472d888082c695e28c4ed7553ea0b45c26575869"
 dependencies = [
  "serde",
  "thiserror",
