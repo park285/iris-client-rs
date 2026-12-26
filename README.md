@@ -6,10 +6,12 @@ Iris API와 webhook v3 연동을 위한 Rust SDK 저장소입니다. 크레이�
 
 ```toml
 [dependencies]
-iris-client-rs = "0.3.6"
+iris-client-rs = "0.4.0"
 ```
 
-0.3.3부터 종료한 클라이언트는 새 요청을 받지 않으며 파일 크기 한도를 벗어난 미디어 요청은 전송 전에 거절합니다. 코드에서는 `iris_client`로 가져다 씁니다.
+Rust 1.101.0 이상이 필요합니다. 코드에서는 `iris_client`로 가져다 씁니다.
+
+0.3에서 옮길 때는 `/media/chunk`에서 원본 바이트를 돌려주는 Iris를 사용하세요. `MediaChunkResponse.chunk_base64`를 디코딩하던 코드에서는 `chunk`(`bytes::Bytes`)를 바로 읽습니다. `MediaChunkResponse`는 더 이상 Serde의 `Serialize`와 `Deserialize`를 구현하지 않습니다.
 
 ```rust
 use iris_client::Client;
