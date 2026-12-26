@@ -9,9 +9,34 @@ use crate::error::Error;
 use crate::hmac::sha256_hex_into;
 use crate::json::nullable;
 use crate::mime::MediaContentType;
-use crate::multipart::{
-    MAX_FILE_MIME_BYTES, MAX_SINGLE_FILE_BYTES, normalize_file_content_type, validate_file_name,
-};
+
+pub const MAX_SINGLE_FILE_BYTES: usize = 30 * 1024 * 1024;
+const MAX_FILE_NAME_BYTES: usize = 255;
+const MAX_FILE_MIME_BYTES: usize = 127;
+
+fn validate_file_name(file_name: &str) -> Result<(), Error> {
+    let invalid = file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.len() > MAX_FILE_NAME_BYTES
+        || file_name
+            .chars()
+            .any(|character| character.is_control() || "/\\\";".contains(character));
+    if invalid {
+        return Err(Error::invalid_input("iris: invalid file name"));
+    }
+    Ok(())
+}
+
+fn normalize_file_content_type(content_type: &str) -> Result<MediaContentType, Error> {
+    let parsed = MediaContentType::parse(content_type)?;
+    if parsed.as_str().len() > MAX_FILE_MIME_BYTES {
+        return Err(Error::invalid_input(format!(
+            "iris: invalid file content type {content_type:?}"
+        )));
+    }
+    Ok(parsed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

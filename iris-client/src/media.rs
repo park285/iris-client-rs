@@ -1,8 +1,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
-
 use bytes::Bytes;
 use http::HeaderMap;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -11,92 +9,10 @@ use serde::Deserialize;
 use crate::error::Error;
 use crate::mime;
 use crate::transport::content_length;
-use crate::types::{MediaChunkRequest, MediaChunkResponse};
+pub use crate::types::normalize_request;
+use crate::types::{MEDIA_MAX_COUNT, MEDIA_MAX_TOTAL_BYTES, MediaChunkRequest, MediaChunkResponse};
 
 pub const PATH_MEDIA_CHUNK: &str = "/media/chunk";
-
-const MEDIA_MAX_INDEX: i64 = 9;
-const MEDIA_MAX_COUNT: i64 = MEDIA_MAX_INDEX + 1;
-const MEDIA_MAX_CHUNK_BYTES: i64 = 512 * 1024;
-const MEDIA_MAX_TOTAL_BYTES: i64 = 30 * 1024 * 1024;
-
-fn positive_decimal(label: &str, value: &str) -> Result<(), Error> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid_input(format!("{label} must not be blank")));
-    }
-    let canonical = !value.starts_with('0')
-        && value.bytes().all(|byte| byte.is_ascii_digit())
-        && value.parse::<i64>().is_ok_and(|parsed| parsed > 0);
-    if !canonical {
-        return Err(Error::invalid_input(format!(
-            "{label} must be a canonical positive decimal"
-        )));
-    }
-    Ok(())
-}
-
-fn positive(label: &str, value: i64) -> Result<(), Error> {
-    if value <= 0 {
-        return Err(Error::invalid_input(format!(
-            "{label} must be positive, got {value}"
-        )));
-    }
-    Ok(())
-}
-
-pub fn normalize_request(
-    mut request: Cow<'_, MediaChunkRequest>,
-) -> Result<Cow<'_, MediaChunkRequest>, Error> {
-    let message_id = request.message_id().trim();
-    if message_id.is_empty() {
-        return Err(Error::invalid_input("messageId must not be blank"));
-    }
-    if request.source_generation_id() < 0 {
-        return Err(Error::invalid_input(format!(
-            "sourceGenerationId must be non-negative, got {}",
-            request.source_generation_id()
-        )));
-    }
-    positive("rawSourceLogId", request.raw_source_log_id())?;
-    positive("sourceLogId", request.source_log_id())?;
-    positive_decimal("chatId", request.chat_id())?;
-    positive_decimal("chatLogId", request.chat_log_id())?;
-    check_range(request.media_index(), request.offset(), request.length())?;
-    if message_id.len() != request.message_id().len() {
-        let normalized = message_id.to_owned();
-        request.to_mut().message_id = normalized;
-    }
-    Ok(request)
-}
-
-fn check_range(media_index: i64, offset: i64, length: i64) -> Result<(), Error> {
-    if !(0..=MEDIA_MAX_INDEX).contains(&media_index) {
-        return Err(Error::invalid_input(format!(
-            "mediaIndex must be between 0 and {MEDIA_MAX_INDEX}, got {media_index}"
-        )));
-    }
-    if offset < 0 {
-        return Err(Error::invalid_input(format!(
-            "offset must be non-negative, got {offset}"
-        )));
-    }
-    if !(1..=MEDIA_MAX_CHUNK_BYTES).contains(&length) {
-        return Err(Error::invalid_input(format!(
-            "length must be between 1 and {MEDIA_MAX_CHUNK_BYTES}, got {length}"
-        )));
-    }
-    if offset > i64::MAX - length {
-        return Err(Error::invalid_input(format!(
-            "offset plus length overflows int64: offset={offset} length={length}"
-        )));
-    }
-    if offset >= MEDIA_MAX_TOTAL_BYTES {
-        return Err(Error::invalid_input(format!(
-            "offset must be less than {MEDIA_MAX_TOTAL_BYTES}, got {offset}"
-        )));
-    }
-    Ok(())
-}
 
 fn lower_sha256_hex(value: &str) -> bool {
     value.len() == 64
