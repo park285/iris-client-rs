@@ -1,8 +1,6 @@
 use std::str::FromStr;
 
-use super::{
-    MAX_MIME_BYTES, MediaContentType, consume_token, is_tchar, normalize_mime, parse_media_type,
-};
+use super::{MAX_MIME_BYTES, MediaContentType, consume_token, is_tchar, normalize_mime};
 
 #[test]
 fn tchar_matches_rfc_9110_token_alphabet() {
@@ -12,18 +10,6 @@ fn tchar_matches_rfc_9110_token_alphabet() {
     for byte in b"()<>@,;:\\\"/[]?={} \t\r\n" {
         assert!(!is_tchar(*byte), "unexpected tchar for {byte}");
     }
-}
-
-#[test]
-fn parse_media_type_splits_base_and_parameters() {
-    assert_eq!(
-        parse_media_type(" Application/JSON ; charset=utf-8 "),
-        Some(("Application", "JSON", "; charset=utf-8 "))
-    );
-    assert_eq!(parse_media_type("image/png"), Some(("image", "png", "")));
-    assert_eq!(parse_media_type("image/png garbage"), None);
-    assert_eq!(parse_media_type("image/"), None);
-    assert_eq!(parse_media_type("image"), None);
 }
 
 #[test]

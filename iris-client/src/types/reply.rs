@@ -2,9 +2,11 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::Error;
+use crate::hmac::sha256_hex_into;
 use crate::json::nullable;
 use crate::mime::MediaContentType;
 
@@ -52,10 +54,17 @@ impl Default for MentionUserId {
 impl MentionUserId {
     pub(crate) fn normalized(self) -> Result<Self, String> {
         match self {
-            Self::Text(text) if text.trim().is_empty() => {
-                Err("iris: mention userId must not be blank".to_owned())
+            Self::Text(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err("iris: mention userId must not be blank".to_owned());
+                }
+                if trimmed.len() == text.len() {
+                    Ok(Self::Text(text))
+                } else {
+                    Ok(Self::Text(trimmed.to_owned()))
+                }
             }
-            Self::Text(text) => Ok(Self::Text(text.trim().to_owned())),
             Self::Number(number) if number <= 0 => Err(format!(
                 "iris: mention userId must be positive, got {number}"
             )),
@@ -389,6 +398,8 @@ pub enum ReplyPayload<'a> {
 }
 
 impl<'a> ReplyPayload<'a> {
+    pub(crate) const IMAGE_KIND: &'static str = "image";
+
     pub const fn text(text: &'a str, mentions: &'a [ReplyMention]) -> Self {
         Self::Text { text, mentions }
     }
@@ -413,7 +424,7 @@ impl<'a> ReplyPayload<'a> {
         match self {
             Self::Text { .. } => "text",
             Self::RichText { .. } => "richtext",
-            Self::Image { .. } => "image",
+            Self::Image { .. } => Self::IMAGE_KIND,
             Self::MultipleImages { .. } => "image_multiple",
             Self::File { .. } => "file",
         }
@@ -437,6 +448,16 @@ impl Default for ReplyState {
 }
 
 impl ReplyState {
+    fn known(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "preparing" | "prepared" | "sending" => Some(Self::InFlight),
+            "handoff_completed" => Some(Self::HandoffCompleted),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Queued => "queued",
@@ -456,19 +477,13 @@ impl fmt::Display for ReplyState {
 
 impl From<&str> for ReplyState {
     fn from(value: &str) -> Self {
-        match value {
-            "queued" => Self::Queued,
-            "preparing" | "prepared" | "sending" => Self::InFlight,
-            "handoff_completed" => Self::HandoffCompleted,
-            "failed" => Self::Failed,
-            _ => Self::Unknown(value.to_owned()),
-        }
+        Self::known(value).unwrap_or_else(|| Self::Unknown(value.to_owned()))
     }
 }
 
 impl From<String> for ReplyState {
     fn from(value: String) -> Self {
-        Self::from(value.as_str())
+        Self::known(&value).unwrap_or(Self::Unknown(value))
     }
 }
 
@@ -484,33 +499,97 @@ impl<'de> Deserialize<'de> for ReplyState {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct ReplyRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<&'a str>,
-    #[serde(rename = "type")]
     pub kind: &'a str,
     pub room: &'a str,
     pub data: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[ReplyMention]>::is_empty")]
     pub mentions: &'a [ReplyMention],
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+impl ReplyRequest<'_> {
+    pub fn capacity_hint(&self) -> usize {
+        let text_len = self.room.len() + self.data.len();
+        if text_len <= 24
+            && self.client_request_id.is_none()
+            && self.thread_id.is_none()
+            && self.mentions.is_empty()
+            && !self
+                .room
+                .bytes()
+                .chain(self.data.bytes())
+                .any(|byte| matches!(byte, 0..=31 | b'"' | b'\\'))
+        {
+            return 64;
+        }
+
+        let capacity = 80
+            + text_len
+            + self.client_request_id.map_or(0, str::len)
+            + self.thread_id.map_or(0, str::len)
+            + 40 * self.mentions.len();
+        if capacity < 1024 {
+            capacity.next_power_of_two()
+        } else {
+            capacity
+        }
+    }
+
+    pub fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+        fn field<T: Serialize + ?Sized>(
+            out: &mut Vec<u8>,
+            prefix: &'static [u8],
+            value: &T,
+        ) -> serde_json::Result<()> {
+            out.extend_from_slice(prefix);
+            serde_json::to_writer(out, value)
+        }
+
+        out.push(b'{');
+        if let Some(id) = self.client_request_id {
+            field(out, br#""clientRequestId":"#, id)?;
+            out.push(b',');
+        }
+        field(out, br#""type":"#, self.kind)?;
+        field(out, br#","room":"#, self.room)?;
+        field(out, br#","data":"#, self.data)?;
+        if let Some(thread) = self.thread_id {
+            field(out, br#","threadId":"#, thread)?;
+        }
+        if !self.mentions.is_empty() {
+            field(out, br#","mentions":"#, self.mentions)?;
+        }
+        out.push(b'}');
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct PartSpec<'a> {
     pub index: usize,
-    pub sha256_hex: String,
-    pub byte_length: usize,
+    pub data: &'a Bytes,
     pub content_type: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_name: Option<&'a str>,
 }
 
-#[derive(Debug, Serialize)]
+impl Serialize for PartSpec<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut part =
+            serializer.serialize_struct("PartSpec", 4 + usize::from(self.file_name.is_some()))?;
+        part.serialize_field("index", &self.index)?;
+        part.serialize_field("sha256Hex", sha256_hex_into(self.data, &mut [0; 64]))?;
+        part.serialize_field("byteLength", &self.data.len())?;
+        part.serialize_field("contentType", self.content_type)?;
+        if let Some(name) = self.file_name {
+            part.serialize_field("fileName", name)?;
+        }
+        part.end()
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,9 +600,9 @@ pub struct MediaMetadata<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<PartSpec<'a>>>,
+    pub images: Option<&'a [PartSpec<'a>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<PartSpec<'a>>>,
+    pub files: Option<[PartSpec<'a>; 1]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

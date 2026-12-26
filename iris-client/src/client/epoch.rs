@@ -8,7 +8,7 @@ use httputil::ReadError;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use super::exchange::{read_capped, read_error_body_capped, retry_after_of, truncate_error_body};
+use super::exchange::{read_capped, read_error_body_capped, retry_after_of};
 use super::{Inner, PATH_AUTH_EPOCH};
 use crate::error::{Error, ErrorKind, HttpError, TransportError};
 use crate::json;
@@ -115,22 +115,23 @@ impl Inner {
             let payload =
                 read_error_body_capped(&mut incoming.body, deadline, RESPONSE_MAX_BYTES).await;
             return Err(Error::http(
-                HttpError::new(
-                    incoming.status,
-                    PATH_AUTH_EPOCH,
-                    &truncate_error_body(payload.bytes()),
-                )
-                .with_retry_after(retry_after),
+                HttpError::from_response(incoming.status, PATH_AUTH_EPOCH, payload.bytes())
+                    .with_retry_after(retry_after),
             ));
         }
-        let payload = read_capped(&mut incoming.body, deadline, RESPONSE_MAX_BYTES)
-            .await
-            .map_err(|error| match error {
-                ReadError::TooLarge { .. } => Error::from_kind(ErrorKind::ResponseTooLarge {
-                    limit: Some(RESPONSE_MAX_BYTES),
-                }),
-                ReadError::Body(error) => transport_error("read authentication epoch", error),
-            })?;
+        let payload = read_capped(
+            &mut incoming.body,
+            deadline,
+            RESPONSE_MAX_BYTES,
+            &incoming.headers,
+        )
+        .await
+        .map_err(|error| match error {
+            ReadError::TooLarge { .. } => Error::from_kind(ErrorKind::ResponseTooLarge {
+                limit: Some(RESPONSE_MAX_BYTES),
+            }),
+            ReadError::Body(error) => transport_error("read authentication epoch", error),
+        })?;
         parse_epoch(&payload)
     }
 }

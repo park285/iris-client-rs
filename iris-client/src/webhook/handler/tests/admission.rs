@@ -9,7 +9,7 @@ use super::{
     TOKEN, UNAUTHORIZED, VALID_BODY, VALID_ID, client_request, get_request, now_ms, server_request,
     signed, signed_at, unsigned_request, with_header,
 };
-use crate::webhook::{EventPayload, MessageJson};
+use crate::webhook::EventPayload;
 use crate::webhooksign::sign_with;
 
 #[tokio::test]
@@ -70,52 +70,6 @@ async fn body_limit_rejects_oversized_payload() {
     assert_eq!(limited.admission_count(), 0);
 }
 
-fn assert_trimmed_envelope(json: &MessageJson) {
-    let texts = [
-        json.user_id.as_str(),
-        json.message_type.as_str(),
-        json.route.as_str(),
-        json.message_id.as_str(),
-        json.chat_log_id.as_str(),
-        json.room_type.as_str(),
-        json.room_link_id.as_str(),
-        json.source_account_id.as_str(),
-        json.origin.as_str(),
-        json.attachment.as_str(),
-    ];
-    let expected_texts = [
-        " user-1 ",
-        "1",
-        "default",
-        "msg-1",
-        "chat-1",
-        "OD",
-        "room-link",
-        "123456789",
-        "WRITE",
-        r#"{"url":"test"}"#,
-    ];
-    assert_eq!(texts, expected_texts);
-    let numbers = (
-        json.source_log_id,
-        json.source_created_at_ms,
-        json.raw_source_log_id,
-        json.source_generation_id,
-        json.thread_scope,
-        json.is_mine,
-    );
-    let expected_numbers = (
-        Some(1_000_000_000_001),
-        1_700_000_000_000,
-        Some(1),
-        Some(1),
-        Some(2),
-        Some(true),
-    );
-    assert_eq!(numbers, expected_numbers);
-    assert_eq!(json.thread_id.as_deref(), Some("123"));
-}
-
 #[tokio::test]
 async fn accepted_request_builds_trimmed_message() {
     let body = r#"{"route":" default ","messageId":" msg-1 ","sourceLogId":1000000000001,"sourceCreatedAtMs":1700000000000,"rawSourceLogId":1,"sourceGenerationId":1,"sourceAccountId":" 123456789 ","text":" hello ","room":" room-1 ","sender":" tester ","userId":" user-1 ","chatLogId":" chat-1 ","roomType":" OD ","roomLinkId":" room-link ","threadId":" 123 ","threadScope":2,"type":" 1 ","isMine":true,"origin":" WRITE ","attachment":"{\"url\":\"test\"}"}"#;
@@ -132,14 +86,29 @@ async fn accepted_request_builds_trimmed_message() {
         fixture.status(server_request(request)).await,
         StatusCode::OK
     );
-    let admissions = fixture.admissions();
-    assert_eq!(admissions.len(), 1);
-    let (message, admitted_body) = &admissions[0];
+    let (message, admitted_body) = fixture.take_admission();
     assert_eq!(admitted_body.as_ref(), body.as_bytes());
     assert_eq!(message.msg, " hello ");
     assert_eq!(message.room, " room-1 ");
     assert_eq!(message.sender.as_deref(), Some("tester"));
-    assert_trimmed_envelope(&message.json);
+    let json = message.json;
+    assert_eq!(json.user_id, " user-1 ");
+    assert_eq!(json.message_type, "1");
+    assert_eq!(json.route, "default");
+    assert_eq!(json.message_id, "msg-1");
+    assert_eq!(json.chat_log_id, "chat-1");
+    assert_eq!(json.room_type, "OD");
+    assert_eq!(json.room_link_id, "room-link");
+    assert_eq!(json.source_account_id, "123456789");
+    assert_eq!(json.origin, "WRITE");
+    assert_eq!(json.attachment, r#"{"url":"test"}"#);
+    assert_eq!(json.source_log_id, Some(1_000_000_000_001));
+    assert_eq!(json.source_created_at_ms, 1_700_000_000_000);
+    assert_eq!(json.raw_source_log_id, Some(1));
+    assert_eq!(json.source_generation_id, Some(1));
+    assert_eq!(json.thread_scope, Some(2));
+    assert_eq!(json.is_mine, Some(true));
+    assert_eq!(json.thread_id.as_deref(), Some("123"));
     assert_eq!(fixture.counters.counts(), ACCEPTED);
     assert!(fixture.counters.decode_latency_nanos.load(Ordering::SeqCst) > 0);
     assert_eq!(
@@ -168,7 +137,7 @@ async fn event_and_observer_payloads_are_preserved() {
             fixture.status(signed(&body, "msg-event-1", "event")).await,
             StatusCode::OK
         );
-        let (message, _) = fixture.admissions().remove(0);
+        let (message, _) = fixture.take_admission();
         assert_eq!(message.json.message_type, "member_nickname_updated");
         assert_eq!(
             message.json.event_payload.as_ref().map(EventPayload::get),
@@ -183,7 +152,7 @@ async fn event_and_observer_payloads_are_preserved() {
             .await,
         StatusCode::OK
     );
-    let (message, _) = fixture.admissions().remove(0);
+    let (message, _) = fixture.take_admission();
     assert_eq!(
         (
             message.msg.as_str(),
@@ -285,7 +254,7 @@ async fn durable_admission_outcomes_map_to_statuses_and_metrics() {
             status
         );
         assert_eq!(fixture.counters.counts(), counts);
-        assert_eq!(fixture.admissions().len(), 1);
+        assert_eq!(fixture.admission_count(), 1);
         assert_eq!(
             fixture
                 .counters
@@ -358,7 +327,7 @@ async fn disabled_external_timeouts_let_store_owned_deadlines_complete() {
 }
 
 async fn wait_for_admission(fixture: &Fixture) {
-    while fixture.admissions().is_empty() {
+    while fixture.admission_count() == 0 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }

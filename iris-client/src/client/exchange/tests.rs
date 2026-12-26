@@ -1,17 +1,17 @@
 use bytes::Bytes;
 
 use super::{
-    RESPONSE_READ_AHEAD_BYTES, ResponseBuffer, TRAILER_MAX_BYTES, TYPED_RESPONSE_MAX_BYTES,
-    Trailer, append_capped, parse_http_error_code, truncate_error_body,
+    BodyBuffer, RESPONSE_READ_AHEAD_BYTES, ResponseBuffer, TRAILER_MAX_BYTES,
+    TYPED_RESPONSE_MAX_BYTES, Trailer, parse_http_error_code,
 };
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, HttpError};
 
 #[test]
 fn complete_json_frame_shares_the_input_even_with_an_oversized_hint() {
     let mut buffer = ResponseBuffer::default();
     let data = Bytes::from(String::from(" {\"msg\":\"한글\"}\n"));
     let address = data.as_ptr();
-    let received = buffer.push(data, usize::MAX).unwrap().unwrap();
+    let received = buffer.push(data, || usize::MAX).unwrap().unwrap();
     assert_eq!(received.value.as_ptr(), address);
     assert_eq!(received.value, " {\"msg\":\"한글\"}");
     assert_eq!(received.trailing, "\n");
@@ -22,13 +22,13 @@ fn a_large_hint_does_not_allocate_the_entire_response_limit_on_the_first_byte() 
     let mut buffer = ResponseBuffer::default();
     assert!(
         buffer
-            .push(Bytes::from_static(b"["), usize::MAX)
+            .push(Bytes::from_static(b"["), || usize::MAX)
             .unwrap()
             .is_none()
     );
     assert!(buffer.partial.capacity() <= RESPONSE_READ_AHEAD_BYTES);
     let tail = Bytes::from(format!("{}]", " ".repeat(RESPONSE_READ_AHEAD_BYTES)));
-    let received = buffer.push(tail, usize::MAX).unwrap().unwrap();
+    let received = buffer.push(tail, || usize::MAX).unwrap().unwrap();
     assert_eq!(received.value.len(), RESPONSE_READ_AHEAD_BYTES + 2);
     assert!(received.trailing.is_empty());
 }
@@ -44,8 +44,8 @@ fn frame_splits_preserve_escapes_unicode_and_scalar_delimiters() {
         let data = Bytes::from(format!("{text}\n"));
         for split in 0..text.len() {
             let mut buffer = ResponseBuffer::default();
-            assert!(buffer.push(data.slice(..split), 0).unwrap().is_none());
-            let frame = buffer.push(data.slice(split..), 0).unwrap().unwrap();
+            assert!(buffer.push(data.slice(..split), || 0).unwrap().is_none());
+            let frame = buffer.push(data.slice(split..), || 0).unwrap().unwrap();
             assert_eq!(frame.value, text);
             assert_eq!(frame.trailing, "\n");
         }
@@ -57,45 +57,54 @@ fn a_delimiter_at_the_start_of_the_next_frame_is_trailing_data() {
     let mut buffer = ResponseBuffer::default();
     assert!(
         buffer
-            .push(Bytes::from_static(b"123"), 0)
+            .push(Bytes::from_static(b"123"), || 0)
             .unwrap()
             .is_none()
     );
-    let frame = buffer.push(Bytes::from_static(b" []"), 0).unwrap().unwrap();
+    let frame = buffer
+        .push(Bytes::from_static(b" []"), || 0)
+        .unwrap()
+        .unwrap();
     assert_eq!(frame.value, "123");
     assert_eq!(frame.trailing, " []");
 }
 
 #[test]
-fn appended_chunks_keep_one_byte_past_the_limit() {
-    let mut payload = b"ab".to_vec();
-    append_capped(&mut payload, &[b'x'; 4096], 4);
-    assert_eq!(payload, b"abxxx");
-    append_capped(&mut payload, b"more", 4);
-    assert_eq!(payload, b"abxxx");
-    let mut small = Vec::new();
-    append_capped(&mut small, b"ok", 4);
-    assert_eq!(small, b"ok");
+fn empty_frames_do_not_force_a_copy_of_the_only_data_frame() {
+    let data = Bytes::from(vec![7; 512]);
+    let mut buffer = BodyBuffer::Single(Bytes::new());
+    for chunk in [Bytes::new(), data.clone(), Bytes::new()] {
+        buffer.push(chunk, || panic!("unexpected reservation"));
+    }
+    let actual = buffer.finish();
+    assert_eq!(actual.as_ptr(), data.as_ptr());
+    assert_eq!(actual, data);
+}
+
+#[test]
+fn split_frames_are_joined_in_order_even_with_a_short_hint() {
+    let mut buffer = BodyBuffer::Single(Bytes::new());
+    for data in [b"ab".as_slice(), b"", b"cd", b"ef"] {
+        buffer.push(Bytes::from_static(data), || 1);
+    }
+    assert_eq!(buffer.finish(), "abcdef");
 }
 
 #[test]
 fn trailer_check_rejects_non_whitespace_before_size_limits() {
     let oversized_garbage = vec![b'x'; TRAILER_MAX_BYTES + 1];
     let error = Trailer {
-        seen: oversized_garbage.len(),
-        total: TYPED_RESPONSE_MAX_BYTES + 1,
+        seen: 0,
+        total: TYPED_RESPONSE_MAX_BYTES,
     }
-    .check(&oversized_garbage)
+    .push(&oversized_garbage)
     .expect_err("non-whitespace garbage");
     assert!(matches!(error.kind(), ErrorKind::UnexpectedResponseBytes));
 
     let oversized_spaces = vec![b' '; TRAILER_MAX_BYTES + 1];
-    let error = Trailer {
-        seen: oversized_spaces.len(),
-        total: oversized_spaces.len(),
-    }
-    .check(&oversized_spaces)
-    .expect_err("too large spaces");
+    let error = Trailer { seen: 0, total: 0 }
+        .push(&oversized_spaces)
+        .expect_err("too large spaces");
     assert!(error.is_response_too_large(), "{error}");
 }
 
@@ -147,23 +156,49 @@ fn error_code_rejects_low_trust_values() {
 
 #[test]
 fn error_body_is_capped_redacted_and_trimmed() {
-    assert!(truncate_error_body("x".repeat(2000).as_bytes()).len() <= 512);
-    let redacted = truncate_error_body(b"error context Bearer abcdef1234567890 trailing");
-    assert!(!redacted.contains("abcdef1234567890"), "{redacted}");
-    assert_eq!(truncate_error_body(b"  boom \n"), "boom");
+    let long = HttpError::from_response(500, "/rooms", "x".repeat(2000).as_bytes());
+    assert_eq!(long.body(), "x".repeat(512));
+    let redacted = HttpError::from_response(
+        500,
+        "/rooms",
+        b"error context Bearer abcdef1234567890 trailing",
+    );
+    assert_eq!(redacted.body(), "error context Bearer *** trailing");
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", b"  boom \n").body(),
+        "boom"
+    );
+    let folded = "  Authorization:\r\n \t\u{2003}";
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", folded.as_bytes()).body(),
+        "Authorization:\r\n \t***"
+    );
+    assert_eq!(
+        HttpError::new(500, "/rooms", "  boom \n").body(),
+        "  boom \n"
+    );
 }
 
 #[test]
 fn error_body_cuts_before_a_split_character() {
     let body = format!("{}한글", "x".repeat(511));
-    assert_eq!(truncate_error_body(body.as_bytes()), "x".repeat(511));
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", body.as_bytes()).body(),
+        "x".repeat(511)
+    );
     let invalid = [b"bad ".as_slice(), &[0xff], b" body"].concat();
-    assert_eq!(truncate_error_body(&invalid), "bad \u{fffd} body");
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", &invalid).body(),
+        "bad \u{fffd} body"
+    );
 }
 
 #[test]
 fn an_uncut_body_keeps_its_trailing_incomplete_sequence_lossily() {
-    assert_eq!(truncate_error_body(b"bad \xed\x95"), "bad \u{fffd}");
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", b"bad \xed\x95").body(),
+        "bad \u{fffd}"
+    );
 }
 
 #[test]
@@ -172,7 +207,7 @@ fn a_cut_after_an_invalid_byte_still_drops_the_split_character() {
     body.resize(510, b'x');
     body.extend_from_slice("한".as_bytes());
     assert_eq!(
-        truncate_error_body(&body),
+        HttpError::from_response(500, "/rooms", &body).body(),
         format!("bad \u{fffd} {}", "x".repeat(504))
     );
 }

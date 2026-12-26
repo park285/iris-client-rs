@@ -179,6 +179,44 @@ async fn stale_requests_do_not_wait_for_a_shared_refresh() {
     guard.allow(ip(31)).await.expect("new IP");
 }
 
+#[test]
+fn runtime_shutdown_releases_a_refresh_before_and_during_lookup() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+    };
+    for started in [false, true] {
+        let mut answers = vec![Answer::Ips(vec![ip(32)])];
+        if started {
+            answers.push(Answer::Hang);
+        }
+        answers.push(Answer::Ips(vec![ip(33)]));
+        let script = Script::new(answers);
+        let first = runtime();
+        let guard = first.block_on(async {
+            let guard = guard(&script).await;
+            expire().await;
+            guard.allow(ip(32)).await.expect("stale IP");
+            if started {
+                script.reach(2).await;
+            }
+            guard
+        });
+        drop(first);
+        let previous = 1 + usize::from(started);
+        assert_eq!(script.calls(), previous);
+        runtime().block_on(async {
+            tokio::time::advance(Duration::from_mins(6)).await;
+            guard.allow(ip(33)).await.expect("refreshed on new runtime");
+            guard.allow(ip(32)).await.expect_err("retired IP");
+        });
+        assert_eq!(script.calls(), previous + 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn refresh_panic_keeps_serving_and_recovers_next_ttl() {
     let script = Script::new([

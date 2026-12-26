@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests;
 
-use serde::de::DeserializeOwned;
+use std::fmt;
+
+use serde::de::{DeserializeOwned, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::error::Error;
@@ -34,17 +36,36 @@ pub const fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+struct NullableElements<T>(Vec<T>);
+
+impl<'de, T: Default + Deserialize<'de>> Deserialize<'de> for NullableElements<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self(Vec::new()))
+    }
+}
+
+impl<'de, T: Default + Deserialize<'de>> Visitor<'de> for NullableElements<T> {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self, A::Error> {
+        while let Some(item) = seq.next_element::<Option<T>>()? {
+            self.0.push(item.unwrap_or_default());
+        }
+        Ok(self)
+    }
+}
+
 pub fn nullable_elements<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
-    let elements = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
-    Ok(elements
-        .unwrap_or_default()
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect())
+    let elements = Option::<NullableElements<T>>::deserialize(deserializer)?;
+    Ok(elements.map_or_else(Vec::new, |items| items.0))
 }
 
 pub fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>

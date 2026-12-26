@@ -4,14 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use iris_h3::CanonicalIp;
 
 use super::peer::{authority, serve_h3};
-use super::support::{EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Reply, Server, TOKEN, Turn, success_for};
+use super::support::{
+    EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Reply, Server, TOKEN, Turn, multipart, success_for,
+};
 use crate::client::Client;
 use crate::error::{Error, ErrorKind, TransportError, chain_text};
 use crate::transport::{DialGuard, GuardError, GuardFuture};
-use crate::types::TextOptions;
+use crate::types::{ReplyMeta, TextOptions};
 
 #[derive(Clone, Default)]
 struct Recording {
@@ -157,6 +160,65 @@ async fn ping_reaches_a_local_h3_server_through_the_guard() {
 }
 
 #[tokio::test]
+async fn typed_h3_response_uses_the_json_frame_not_the_declared_length() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            let body = format!(
+                r#"{{"padding":"{}","rooms":[{{"chatId":42}}]}}"#,
+                "x".repeat(128 << 10)
+            );
+            let length = match turn.attempt {
+                1 => body.len().to_string(),
+                2 => "1".to_owned(),
+                _ => "16777217".to_owned(),
+            };
+            Reply::json(200, body).header(http::header::CONTENT_LENGTH, &length)
+        })
+    });
+    let client = server.client();
+    for _ in 0..3 {
+        let rooms = client.get_rooms().await.expect("typed response");
+        assert_eq!(rooms.rooms[0].chat_id, 42);
+    }
+}
+
+#[tokio::test]
+async fn large_h3_media_is_bounded_by_the_request_not_the_header() {
+    let server = serve_h3(|turn| {
+        ready(if turn.request.is_discovery() {
+            Reply::epoch(EPOCH)
+        } else {
+            let length = 512 * 1024 + usize::from(turn.attempt == 3);
+            let data = Bytes::from(vec![7; length]);
+            let metadata = format!(
+                r#"{{"totalLength":{length},"mimeType":"image/png","sha256":"{}","eof":true,"mediaCount":1}}"#,
+                crate::hmac::sha256_hex(&data)
+            );
+            let reply = Reply::text(200, data)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                .header(http::HeaderName::from_static("x-iris-media"), &metadata);
+            match turn.attempt {
+                1 => reply.header(http::header::CONTENT_LENGTH, "524288"),
+                2 => reply.header(http::header::CONTENT_LENGTH, "18446744073709551615"),
+                _ => reply.header(http::header::CONTENT_LENGTH, "1"),
+            }
+        })
+    });
+    let client = server.client();
+    let request = super::queries::media_request("message-1");
+    let result = client.fetch_media_chunk(&request).await.unwrap();
+    assert_eq!(result.chunk.len(), 512 * 1024);
+    assert!(result.chunk.iter().all(|&byte| byte == 7));
+    let mismatch = client.fetch_media_chunk(&request).await.unwrap_err();
+    assert!(chain_text(&mismatch).contains("Content-Length"));
+    let oversized = client.fetch_media_chunk(&request).await.unwrap_err();
+    assert!(oversized.is_response_too_large());
+    assert_eq!(server.attempts(), 3);
+}
+
+#[tokio::test]
 async fn media_content_length_must_match_the_bytes_received_over_h3() {
     let server = serve_h3(|turn| {
         ready(if turn.request.is_discovery() {
@@ -221,6 +283,49 @@ async fn epoch_refresh_resigns_over_h3() {
     for request in &protected {
         assert_eq!(request.json()["clientRequestId"], "h3-epoch-id");
     }
+}
+
+#[tokio::test]
+async fn full_image_batch_replays_the_signed_body_over_h3() {
+    let server = serve_h3(|turn| ready(rotating_h3(&turn)));
+    let images: [_; 8] = std::array::from_fn(|index| {
+        let mut data = vec![0; 4096 + index];
+        data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        Bytes::from(data)
+    });
+    server
+        .client()
+        .send_multiple_images(
+            "room-a",
+            &images,
+            &ReplyMeta::new().with_client_request_id("h3-images-id"),
+        )
+        .await
+        .expect("accepted");
+    assert_eq!((server.discoveries(), server.attempts()), (2, 2));
+    let requests = server.protected();
+    let (first, second) = (&requests[0], &requests[1]);
+    assert!(first.signed_under("", EPOCH));
+    assert!(second.signed_under("", NEXT_EPOCH));
+    assert_eq!(first.body, second.body);
+    assert_eq!(
+        first.headers[http::header::CONTENT_TYPE],
+        second.headers[http::header::CONTENT_TYPE]
+    );
+    for request in &requests {
+        assert_eq!(
+            request.headers[http::header::CONTENT_LENGTH],
+            request.body.len().to_string()
+        );
+    }
+    let parts = multipart(first);
+    assert_eq!(parts[0].json()["clientRequestId"], "h3-images-id");
+    assert!(
+        parts[1..]
+            .iter()
+            .map(|part| part.body)
+            .eq(images.iter().map(Bytes::as_ref))
+    );
 }
 
 #[tokio::test]

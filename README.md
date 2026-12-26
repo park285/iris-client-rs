@@ -25,7 +25,7 @@ use iris_client::Client;
 | 웹훅 수신 | `iris_client::webhook::Handler::builder` | 서명과 본문을 검증하고 호출자가 제공한 중복 저장소와 접수기에 처리를 맡깁니다. |
 | 메시지 해석 | `decode_message`, `MessageContext` | `decode_message`는 본문의 형식과 필드를 검사합니다. HTTP 헤더와 서명은 검사하지 않습니다. |
 | 방 종류 판별 | `iris_client::webhook::is_open_chat(room_type, room_link_id)` | 방 링크 ID가 있거나 방 종류가 `O`·`o`로 시작하면 오픈채팅으로 판정 |
-| 웹훅 서명 | `iris_client::webhooksign::sign_request` | 정규화한 요청 대상·호스트·메시지 ID와 본문 해시를 사용해 웹훅 v3 서명을 생성합니다. |
+| 웹훅 서명 | `iris_client::webhooksign::sign_request`, `iris_client::webhooksign::WebhookSigner` | 한 번만 서명할 때는 `sign_request`를 호출합니다. 같은 키로 여러 요청을 보낼 때는 `WebhookSigner::new(secret)?`로 한 번 준비한 뒤 요청마다 `signer.sign_request(&mut request)?`를 호출합니다. |
 | 답장 재발급 | `iris_client::send_with_reissue`, `ReplyState` | 전송 인계 전 충돌로 판정될 때만 다음 세대의 `clientRequestId`로 전송합니다. |
 | 미디어 읽기 | `Client::fetch_media_chunk` | `/media/chunk`에서 최대 512 KiB의 조각을 요청하고 응답 범위와 메타데이터를 확인합니다. |
 
@@ -38,6 +38,8 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 [요청 서명](iris-client/testdata/iris_auth_vectors.json), [웹훅 v3 서명](iris-client/testdata/webhook_signature_v3_vectors.json), [웹훅 본문](iris-client/testdata/webhook_payload_vectors.json), [답장 접수 보존 기간](iris-client/testdata/reply_admission_retention.json)을 계약 벡터와 대조합니다. [답장 충돌 응답](iris-client/testdata/reply_conflicts.json)은 로컬 서버에서 받아 오류 코드가 보존되고 인계 전 실패에만 재발급이 허용되는지 확인합니다. 인증 epoch의 동시 갱신과 재발급 횟수는 Rust 테스트와 형식 검증에서 다룹니다. 응답 크기 경계는 Rust 테스트로 확인합니다.
 
 보호 요청의 인증 epoch가 일치하지 않으면 사용한 값과 현재 캐시가 같은 경우에만 캐시를 비웁니다. 같은 호출에서 한 번까지 원래 본문과 기한으로 다시 서명합니다. 두 번째 불일치도 캐시에서 사용한 값을 지우고 오류를 반환합니다. API 서명은 디코딩한 쿼리 키의 중복을 거부합니다. 웹훅은 중복을 보존하고 인코딩한 키와 값 순으로 정렬합니다.
+
+`WebhookSigner`는 서명 키만 재사용합니다. 요청마다 현재 본문의 해시와 타임스탬프, 새 nonce로 웹훅 v3 서명을 만듭니다. 키를 교체하면 새 키로 `WebhookSigner`를 다시 만드세요.
 
 답장 재발급은 `send_with_reissue(base, derive, is_pre_handoff_conflict, send)`가 맡습니다. 세대 0은 `base.trim()`을 보냅니다. 인계 전 충돌이면 `derive`에 공백을 제거한 원래 ID와 다음 세대를 넘깁니다. 마지막 세대는 `REPLY_REISSUE_MAX_GENERATIONS`입니다. 실패는 `ReissueFailure`의 `Rejected`, `Exhausted`, `Underivable`로 나뉩니다.
 

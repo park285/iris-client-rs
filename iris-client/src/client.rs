@@ -7,7 +7,7 @@ mod send;
 mod tests;
 
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,10 +23,8 @@ use crate::endpoint::{self, BaseEndpoint};
 use crate::error::{Error, ErrorKind, TransportError, redacted_url};
 use crate::hmac::Signer;
 use crate::media;
-use crate::request_target::Query;
-use crate::transport::{
-    Body, DialGuard, H3Settings, H3Transport, Http1Transport, Outgoing, Transport,
-};
+use crate::request_target::build_target;
+use crate::transport::{Body, DialGuard, H3Transport, Outgoing, Transport};
 use crate::types::{
     MediaChunkRequest, MediaChunkResponse, MemberListResponse, NicknameHistorySearchResponse,
     QueryMemberStatsRequest, QueryRecentMessagesRequest, RecentMessagesResponse,
@@ -59,13 +57,15 @@ pub enum TransportKind {
 
 impl TransportKind {
     pub fn parse(value: &str) -> Result<Self, Error> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "h3" => Ok(Self::H3),
-            "http1" => Ok(Self::Http1),
-            _ => Err(Error::invalid_input(format!(
-                "iris: unsupported transport {value:?} (want h3 or http1)"
-            ))),
-        }
+        let name = value.trim();
+        [Self::H3, Self::Http1]
+            .into_iter()
+            .find(|kind| name.eq_ignore_ascii_case(kind.as_str()))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "iris: unsupported transport {value:?} (want h3 or http1)"
+                ))
+            })
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -194,9 +194,28 @@ impl ClientBuilder {
         let base = endpoint::parse(base_url).map_err(|message| {
             Error::invalid_input(format!("iris: invalid base endpoint: {message}"))
         })?;
-        let transport = self
-            .select_transport(&base)
-            .map_err(|error| error.context("select transport"))?;
+        let transport = match self.transport {
+            TransportKind::Http1 if !endpoint::is_loopback_host(base.hostname()) => {
+                Err(Error::from_kind(ErrorKind::Http1ProbeOnly))
+            }
+            TransportKind::Http1 if base.scheme() != "http" => Err(Error::invalid_input(
+                "iris: http1 transport requires an http base URL",
+            )),
+            TransportKind::Http1 => Ok(Transport::Http1),
+            TransportKind::H3 if base.scheme() != "https" => Err(Error::invalid_input(format!(
+                "iris: h3 transport requires https base URL, got {}",
+                base.scheme()
+            ))),
+            TransportKind::H3 => H3Transport::new(
+                &base,
+                self.h3_ca_cert_file.as_deref(),
+                self.h3_server_name,
+                self.h3_dial_guard,
+            )
+            .map(|transport| Transport::H3(Box::new(transport)))
+            .map_err(|error| error.context("build h3 transport")),
+        }
+        .map_err(|error| error.context("select transport"))?;
         Ok(Client {
             inner: Arc::new(Inner {
                 signer: Signer::new(bot_token),
@@ -210,38 +229,6 @@ impl ClientBuilder {
                 closing: tokio::sync::Mutex::new(Closing::Pending),
             }),
         })
-    }
-
-    fn select_transport(&self, base: &BaseEndpoint) -> Result<Transport, Error> {
-        match self.transport {
-            TransportKind::Http1 => {
-                if !endpoint::is_loopback_host(base.hostname()) {
-                    return Err(Error::from_kind(ErrorKind::Http1ProbeOnly));
-                }
-                if base.scheme() != "http" {
-                    return Err(Error::invalid_input(
-                        "iris: http1 transport requires an http base URL",
-                    ));
-                }
-                Ok(Transport::Http1(Http1Transport))
-            }
-            TransportKind::H3 => {
-                if base.scheme() != "https" {
-                    return Err(Error::invalid_input(format!(
-                        "iris: h3 transport requires https base URL, got {}",
-                        base.scheme()
-                    )));
-                }
-                let settings = H3Settings {
-                    ca_file: self.h3_ca_cert_file.as_deref(),
-                    server_name: self.h3_server_name.as_deref(),
-                    guard: self.h3_dial_guard.clone(),
-                };
-                H3Transport::new(settings, base)
-                    .map(|transport| Transport::H3(Box::new(transport)))
-                    .map_err(|error| error.context("build h3 transport"))
-            }
-        }
     }
 }
 
@@ -264,7 +251,9 @@ enum Closing {
 
 impl Inner {
     async fn close_transport(self: Arc<Self>) {
-        self.transport.close().await;
+        if let Transport::H3(transport) = &self.transport {
+            transport.close().await;
+        }
     }
 
     fn check_open(&self) -> Result<(), Error> {
@@ -342,7 +331,7 @@ impl Client {
 
     pub async fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
-        if matches!(self.inner.transport, Transport::Http1(_)) {
+        if matches!(self.inner.transport, Transport::Http1) {
             return;
         }
         self.finish_close().await;
@@ -374,7 +363,7 @@ impl Client {
         self.inner.check_open()?;
         let segment = safe_path_segment("request ID", request_id)
             .map_err(|error| error.context("get reply status"))?;
-        let path = format!("{PATH_REPLY_STATUS}/{segment}");
+        let path = [PATH_REPLY_STATUS, "/", segment].concat();
         let snapshot: ReplyStatusSnapshot = self.inner.get(&path).await?;
         if snapshot.request_id != segment {
             return Err(Error::transport(TransportError::new(
@@ -392,7 +381,8 @@ impl Client {
         request: &QueryMemberStatsRequest,
     ) -> Result<StatsResponse, Error> {
         self.inner.check_open()?;
-        let call = Call::json(PATH_QUERY_MEMBER_STATS, request, true)?;
+        let capacity = 64 + request.period.as_ref().map_or(0, String::len);
+        let call = Call::json(PATH_QUERY_MEMBER_STATS, request, true, capacity)?;
         self.inner
             .request_typed(&call)
             .await
@@ -404,7 +394,14 @@ impl Client {
         request: &QueryRecentMessagesRequest,
     ) -> Result<RecentMessagesResponse, Error> {
         self.inner.check_open()?;
-        let call = Call::json(PATH_QUERY_RECENT_MESSAGES, request, true)?;
+        let capacity = 128
+            + request.thread_id.as_ref().map_or(0, String::len)
+            + request
+                .chat_log_ids
+                .iter()
+                .map(|id| id.len() + 3)
+                .sum::<usize>();
+        let call = Call::json(PATH_QUERY_RECENT_MESSAGES, request, true, capacity)?;
         self.inner
             .request_typed(&call)
             .await
@@ -416,9 +413,14 @@ impl Client {
     }
 
     pub async fn get_members(&self, chat_id: i64) -> Result<MemberListResponse, Error> {
-        self.inner
-            .get(&format!("{PATH_ROOMS}/{chat_id}/members"))
-            .await
+        let path = [
+            PATH_ROOMS,
+            "/",
+            chat_id.format_into(&mut NumBuffer::new()),
+            "/members",
+        ]
+        .concat();
+        self.inner.get(&path).await
     }
 
     pub async fn get_members_with_profile_refresh(
@@ -426,9 +428,14 @@ impl Client {
         chat_id: i64,
         profile_user_id: i64,
     ) -> Result<MemberListResponse, Error> {
-        let mut params = Query::default();
-        params.push("profileUserId", profile_user_id.to_string());
-        let path = params.append_to(format!("{PATH_ROOMS}/{chat_id}/members"));
+        let path = [
+            PATH_ROOMS,
+            "/",
+            chat_id.format_into(&mut NumBuffer::new()),
+            "/members?profileUserId=",
+            profile_user_id.format_into(&mut NumBuffer::new()),
+        ]
+        .concat();
         self.inner.get(&path).await
     }
 
@@ -436,26 +443,35 @@ impl Client {
         &self,
         query: &RoomEventsQuery,
     ) -> Result<Vec<RoomEventRecord>, Error> {
-        let mut params = Query::default();
-        if let Some(limit) = query.limit {
-            params.push("limit", limit.to_string());
-        }
-        if let Some(after) = query.after {
-            params.push("after", after.to_string());
-        }
-        if let Some(before) = query.before {
-            params.push("before", before.to_string());
-        }
-        if let Some(event_type) = &query.event_type {
-            params.push("eventType", event_type.as_str());
-        }
-        if let Some(user_id) = query.user_id {
-            params.push("userId", user_id.to_string());
-        }
-        if query.descending {
-            params.push("order", "desc");
-        }
-        let path = params.append_to(format!("{PATH_ROOMS}/{}/events", query.chat_id));
+        let mut after = NumBuffer::new();
+        let mut before = NumBuffer::new();
+        let mut limit = NumBuffer::new();
+        let mut user = NumBuffer::new();
+        let path = build_target(
+            &[
+                PATH_ROOMS,
+                "/",
+                query.chat_id.format_into(&mut NumBuffer::new()),
+                "/events",
+            ],
+            &[
+                (
+                    "after",
+                    query.after.map(|n| n.get().format_into(&mut after)),
+                ),
+                (
+                    "before",
+                    query.before.map(|n| n.get().format_into(&mut before)),
+                ),
+                ("eventType", query.event_type.as_deref()),
+                (
+                    "limit",
+                    query.limit.map(|n| n.get().format_into(&mut limit)),
+                ),
+                ("order", query.descending.then_some("desc")),
+                ("userId", query.user_id.map(|n| n.format_into(&mut user))),
+            ],
+        );
         self.inner.get(&path).await
     }
 
@@ -465,13 +481,20 @@ impl Client {
         name: &str,
         limit: Option<NonZeroU32>,
     ) -> Result<NicknameHistorySearchResponse, Error> {
-        let mut params = Query::default();
-        params.push("match", "exact");
-        params.push("name", name.trim());
-        if let Some(limit) = limit {
-            params.push("limit", limit.to_string());
-        }
-        let path = params.append_to(format!("{PATH_ROOMS}/{chat_id}/nickname-history/search"));
+        let mut digits = NumBuffer::new();
+        let path = build_target(
+            &[
+                PATH_ROOMS,
+                "/",
+                chat_id.format_into(&mut NumBuffer::new()),
+                "/nickname-history/search",
+            ],
+            &[
+                ("limit", limit.map(|n| n.get().format_into(&mut digits))),
+                ("match", Some("exact")),
+                ("name", Some(name.trim())),
+            ],
+        );
         self.inner.get(&path).await
     }
 
@@ -482,7 +505,11 @@ impl Client {
         self.inner.check_open()?;
         let normalized = media::normalize_request(Cow::Borrowed(request))
             .map_err(|error| error.context("validate media chunk request"))?;
-        let call = Call::json(media::PATH_MEDIA_CHUNK, normalized.as_ref(), true)?;
+        let capacity = 216
+            + normalized.message_id().len()
+            + normalized.chat_id().len()
+            + normalized.chat_log_id().len();
+        let call = Call::json(media::PATH_MEDIA_CHUNK, normalized.as_ref(), true, capacity)?;
         let limit = usize::try_from(normalized.length())
             .map_err(|_| Error::invalid_input("invalid media length"))?;
         let response = self

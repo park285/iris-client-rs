@@ -14,7 +14,7 @@ use crate::error::Error;
 #[non_exhaustive]
 pub struct BaseEndpoint {
     url: String,
-    scheme: String,
+    scheme: &'static str,
     host: String,
     hostname: String,
     port: Option<NonZeroU16>,
@@ -26,8 +26,8 @@ impl BaseEndpoint {
         &self.url
     }
 
-    pub fn scheme(&self) -> &str {
-        &self.scheme
+    pub const fn scheme(&self) -> &str {
+        self.scheme
     }
 
     pub fn host(&self) -> &str {
@@ -77,9 +77,6 @@ pub fn parse(raw: &str) -> Result<BaseEndpoint, String> {
         .parse()
         .map_err(|_| "base endpoint is malformed".to_owned())?;
     let scheme = validate_scheme(&uri, normalized)?;
-    if uri.query().is_some() {
-        return Err("base endpoint must not include a query".to_owned());
-    }
     let authority = uri
         .authority()
         .ok_or_else(|| "base endpoint must include a host".to_owned())?;
@@ -91,7 +88,7 @@ pub fn parse(raw: &str) -> Result<BaseEndpoint, String> {
     let url = format!("{scheme}://{host}{path}");
     Ok(BaseEndpoint {
         url,
-        scheme: scheme.to_owned(),
+        scheme,
         host,
         hostname,
         port,

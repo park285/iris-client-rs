@@ -95,9 +95,7 @@ struct Allowset {
 
 struct State {
     host: String,
-    ttl: Duration,
-    max_stale: Duration,
-    resolve_timeout: Duration,
+    options: DialGuardOptions,
     resolver: Arc<dyn Resolve>,
     allowset: Mutex<Allowset>,
 }
@@ -117,8 +115,8 @@ impl fmt::Debug for BaseUrlDialGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BaseUrlDialGuard")
             .field("host", &self.state.host)
-            .field("ttl", &self.state.ttl)
-            .field("max_stale", &self.state.max_stale)
+            .field("ttl", &self.state.options.ttl)
+            .field("max_stale", &self.state.options.max_stale)
             .finish_non_exhaustive()
     }
 }
@@ -139,13 +137,7 @@ fn guard_host(base_url: &str) -> Result<String, Error> {
     Ok(base.hostname().to_owned())
 }
 
-struct ValidatedOptions {
-    ttl: Duration,
-    max_stale: Duration,
-    resolve_timeout: Duration,
-}
-
-fn validate_options(options: DialGuardOptions) -> Result<ValidatedOptions, Error> {
+fn validate_options(options: DialGuardOptions) -> Result<DialGuardOptions, Error> {
     if options.ttl.is_zero() {
         return Err(Error::invalid_input(
             "iris: H3 dial guard ttl must be positive",
@@ -166,7 +158,7 @@ fn validate_options(options: DialGuardOptions) -> Result<ValidatedOptions, Error
             "iris: H3 dial guard max_stale must be at least ttl",
         ));
     }
-    Ok(ValidatedOptions {
+    Ok(DialGuardOptions {
         ttl: options.ttl.min(LONGEST_WAIT),
         max_stale: options.max_stale.min(LONGEST_WAIT),
         resolve_timeout: options.resolve_timeout.min(LONGEST_WAIT),
@@ -184,12 +176,9 @@ impl BaseUrlDialGuard {
         resolver: Arc<dyn Resolve>,
     ) -> Result<Self, Error> {
         let host = guard_host(base_url).map_err(|error| error.context("parse base URL host"))?;
-        let validated = validate_options(options)?;
         let state = Arc::new(State {
             host,
-            ttl: validated.ttl,
-            max_stale: validated.max_stale,
-            resolve_timeout: validated.resolve_timeout,
+            options: validate_options(options)?,
             resolver,
             allowset: Mutex::new(Allowset {
                 allowed: HashSet::new(),
@@ -211,7 +200,7 @@ impl BaseUrlDialGuard {
         {
             let mut current = state.lock();
             current.allowed = allowed;
-            current.expires_at = Some(now + state.ttl);
+            current.expires_at = Some(now + state.options.ttl);
             current.refreshed_at = Some(now);
         }
         Ok(Self { state })
@@ -223,7 +212,8 @@ impl BaseUrlDialGuard {
             Decision::Allow => return Ok(()),
             Decision::Wait(mut done) => {
                 let _ = done.changed().await;
-                if self.state.permits_fresh(key) {
+                let current = self.state.lock();
+                if self.state.permits_fresh(&current, key, Instant::now()) {
                     return Ok(());
                 }
             }
@@ -241,25 +231,22 @@ impl State {
         self.allowset.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn is_too_stale(&self, current: &Allowset, now: Instant) -> bool {
+    fn permits_fresh(&self, current: &Allowset, key: IpAddr, now: Instant) -> bool {
         current
             .refreshed_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= self.max_stale)
-    }
-
-    fn permits_fresh(&self, key: IpAddr) -> bool {
-        let now = Instant::now();
-        let current = self.lock();
-        !self.is_too_stale(&current, now) && current.allowed.contains(&key)
+            .is_none_or(|at| now.saturating_duration_since(at) < self.options.max_stale)
+            && current.allowed.contains(&key)
     }
 
     async fn resolve(&self) -> Result<HashSet<IpAddr>, Error> {
-        let addresses =
-            tokio::time::timeout(self.resolve_timeout, self.resolver.lookup(&self.host))
-                .await
-                .map_err(|_| Error::from_kind(ErrorKind::DeadlineExceeded))
-                .and_then(|lookup| lookup.map_err(Error::foreign))
-                .map_err(|error| error.context("resolve host"))?;
+        let addresses = tokio::time::timeout(
+            self.options.resolve_timeout,
+            self.resolver.lookup(&self.host),
+        )
+        .await
+        .map_err(|_| Error::from_kind(ErrorKind::DeadlineExceeded))
+        .and_then(|lookup| lookup.map_err(Error::foreign))
+        .map_err(|error| error.context("resolve host"))?;
         let allowed = allowset(&addresses);
         if allowed.is_empty() {
             return Err(Error::message("DNS returned no IP addresses"));
@@ -268,63 +255,45 @@ impl State {
     }
 
     fn check_or_refresh(state: &Arc<Self>, key: IpAddr) -> Decision {
-        let now = Instant::now();
         let mut current = state.lock();
+        let now = Instant::now();
         let expired = current.expires_at.is_some_and(|at| now >= at);
-        let fresh = !state.is_too_stale(&current, now);
-        let permitted = current.allowed.contains(&key);
-        if expired {
-            let receiver = Self::ensure_refresh(state, &mut current);
-            return if permitted && fresh {
-                Decision::Allow
-            } else {
-                Decision::Wait(receiver)
-            };
-        }
-        if permitted && fresh {
-            return Decision::Allow;
-        }
-        match &current.refresh {
-            Some(refresh) => Decision::Wait(refresh.clone()),
-            None => Decision::Deny,
-        }
-    }
-
-    fn ensure_refresh(state: &Arc<Self>, current: &mut Allowset) -> watch::Receiver<()> {
-        if let Some(refresh) = &current.refresh {
-            return refresh.clone();
-        }
-        let (sender, receiver) = watch::channel(());
-        current.refresh = Some(receiver.clone());
-        tokio::spawn(Self::run_refresh(Arc::clone(state), sender));
-        receiver
-    }
-
-    async fn run_refresh(task_state: Arc<Self>, sender: watch::Sender<()>) {
-        let mut guard = DropGuard::new(
-            (Arc::clone(&task_state), Some(sender)),
-            |(state, sender)| {
-                if let Some(sender) = sender {
-                    state.finish_refresh(None);
-                    sender.send_replace(());
-                }
-            },
-        );
-        let outcome = match task_state.resolve().await {
-            Ok(allowed) => Some(allowed),
-            Err(error) => {
-                tracing::warn!(
-                    host = %task_state.host,
-                    err = chain_text(&error),
-                    "H3 dial guard DNS refresh failed; keeping stale allowset"
-                );
-                None
-            }
+        let start = (expired && current.refresh.is_none()).then(|| {
+            let (sender, receiver) = watch::channel(());
+            current.refresh = Some(receiver);
+            sender
+        });
+        let decision = if state.permits_fresh(&current, key, now) {
+            Decision::Allow
+        } else if let Some(refresh) = &current.refresh {
+            Decision::Wait(refresh.clone())
+        } else {
+            Decision::Deny
         };
-        let sender = guard.1.take();
-        task_state.finish_refresh(outcome);
-        if let Some(sender) = sender {
+        drop(current);
+        if let Some(sender) = start {
+            tokio::spawn(Self::run_refresh(Arc::clone(state), sender));
+        }
+        decision
+    }
+
+    fn run_refresh(state: Arc<Self>, sender: watch::Sender<()>) -> impl Future<Output = ()> {
+        let mut refresh = DropGuard::new((state, None), move |(state, outcome)| {
+            state.finish_refresh(outcome);
             sender.send_replace(());
+        });
+        async move {
+            let (state, outcome) = &mut *refresh;
+            match state.resolve().await {
+                Ok(allowed) => *outcome = Some(allowed),
+                Err(error) => {
+                    tracing::warn!(
+                        host = %state.host,
+                        err = chain_text(&error),
+                        "H3 dial guard DNS refresh failed; keeping stale allowset"
+                    );
+                }
+            }
         }
     }
 
@@ -335,10 +304,10 @@ impl State {
             Some(allowed) => {
                 current.allowed = allowed;
                 current.refreshed_at = Some(now);
-                current.expires_at = Some(now + self.ttl);
+                current.expires_at = Some(now + self.options.ttl);
             }
             None => {
-                current.expires_at = Some(now + self.ttl.min(FAILED_REFRESH_RETRY));
+                current.expires_at = Some(now + self.options.ttl.min(FAILED_REFRESH_RETRY));
             }
         }
         current.refresh = None;

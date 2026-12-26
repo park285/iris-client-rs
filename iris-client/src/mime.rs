@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -10,8 +9,6 @@ use serde::{Serialize, Serializer};
 use crate::error::Error;
 
 pub const MAX_MIME_BYTES: usize = 128;
-
-pub type SplitMediaType<'a> = (&'a str, &'a str, &'a str);
 
 pub const fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -46,13 +43,6 @@ pub fn consume_token(value: &str) -> (&str, &str) {
     value.split_at(end)
 }
 
-pub fn parse_media_type(value: &str) -> Option<SplitMediaType<'_>> {
-    let (head, rest) = value.split_at(value.find(';').unwrap_or(value.len()));
-    let base = head.trim();
-    let (top, subtype) = base.split_once('/')?;
-    (is_token(top) && is_token(subtype)).then_some((top, subtype, rest))
-}
-
 pub fn valid_mime(trimmed: &str) -> bool {
     trimmed.len() <= MAX_MIME_BYTES
         && trimmed
@@ -71,15 +61,11 @@ pub fn normalize_mime(value: &str) -> Result<String, Error> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MediaContentType(Cow<'static, str>);
+pub struct MediaContentType(String);
 
 impl MediaContentType {
-    pub(crate) const fn from_static(value: &'static str) -> Self {
-        Self(Cow::Borrowed(value))
-    }
-
     pub fn parse(value: &str) -> Result<Self, Error> {
-        normalize_mime(value).map(|normalized| Self(Cow::Owned(normalized)))
+        normalize_mime(value).map(Self)
     }
 
     pub fn as_str(&self) -> &str {

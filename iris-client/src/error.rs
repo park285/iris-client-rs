@@ -2,7 +2,8 @@ mod http;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
+use std::borrow::Cow;
+use std::fmt::{self, Write};
 use std::sync::Arc;
 
 pub use self::http::{
@@ -40,6 +41,20 @@ impl Flags {
 
     const fn without(self, flag: Self) -> Self {
         Self(self.0 & !flag.0)
+    }
+
+    const fn with_cause(self, cause: Option<&Error>) -> Self {
+        let Some(cause) = cause else {
+            return self;
+        };
+        let mut flags = self.union(cause.flags);
+        if flags.has(Self::NOT_SENT) {
+            flags = flags.without(Self::TRANSPORT);
+        }
+        if flags.has(Self::BLOCKS_RETRY) {
+            flags = flags.without(Self::RETRYABLE);
+        }
+        flags
     }
 }
 
@@ -101,22 +116,23 @@ pub enum ErrorKind {
     Foreign(Arc<dyn std::error::Error + Send + Sync>),
 }
 
-fn format_wrapped(fallback: &str, message: &str, cause: Option<&Error>) -> String {
-    match (message.is_empty(), cause) {
-        (true, None) => fallback.to_owned(),
-        (false, None) => format!("{fallback}: {message}"),
-        (true, Some(cause)) => cause.to_string(),
-        (false, Some(cause)) => format!("{message}: {cause}"),
-    }
+const fn format_wrapped(fallback: &str, message: &str, cause: Option<&Error>) -> impl fmt::Display {
+    fmt::from_fn(move |f| match (message.is_empty(), cause) {
+        (true, None) => f.write_str(fallback),
+        (false, None) => write!(f, "{fallback}: {message}"),
+        (true, Some(cause)) => fmt::Display::fmt(cause, f),
+        (false, Some(cause)) => write!(f, "{message}: {cause}"),
+    })
 }
 
-fn format_too_large(limit: Option<usize>) -> String {
-    match limit {
-        Some(limit) => {
-            format!("iris: response body exceeds maximum allowed size (limit {limit} bytes)")
+const fn format_too_large(limit: Option<usize>) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        f.write_str("iris: response body exceeds maximum allowed size")?;
+        if let Some(limit) = limit {
+            write!(f, " (limit {limit} bytes)")?;
         }
-        None => "iris: response body exceeds maximum allowed size".to_owned(),
-    }
+        Ok(())
+    })
 }
 
 impl ErrorKind {
@@ -124,34 +140,35 @@ impl ErrorKind {
         match self {
             Self::Http(error) => http_flags(error),
             Self::Transport(error) => transport_flags(error),
-            Self::NotSent { cause, .. } => {
-                let inner = cause.as_deref().map_or(Flags::EMPTY, |item| item.flags);
-                let combined = inner.without(Flags::TRANSPORT).union(Flags::NOT_SENT);
-                if combined.has(Flags::BLOCKS_RETRY) {
-                    combined.without(Flags::RETRYABLE)
-                } else {
-                    combined
-                }
-            }
-            Self::Closed { cause } => cause
-                .as_deref()
-                .map_or(Flags::EMPTY, |item| item.flags)
-                .union(Flags::CLOSED)
+            Self::NotSent { cause, .. } => Flags::NOT_SENT.with_cause(cause.as_deref()),
+            Self::Closed { cause } => Flags::CLOSED
                 .union(Flags::BLOCKS_RETRY)
-                .without(Flags::RETRYABLE),
+                .with_cause(cause.as_deref()),
             Self::H3EgressDenied { not_sent, cause } => {
-                let mut combined = cause
-                    .as_deref()
-                    .map_or(Flags::EMPTY, |item| item.flags)
-                    .union(Flags::H3_EGRESS_DENIED)
-                    .union(Flags::BLOCKS_RETRY)
-                    .without(Flags::RETRYABLE);
+                let mut flags = Flags::H3_EGRESS_DENIED.union(Flags::BLOCKS_RETRY);
                 if *not_sent {
-                    combined = combined.union(Flags::NOT_SENT).without(Flags::TRANSPORT);
+                    flags = flags.union(Flags::NOT_SENT);
                 }
-                combined
+                flags.with_cause(cause.as_deref())
             }
-            _ => leaf_flags(self),
+            Self::DeadlineExceeded => Flags::DEADLINE_EXCEEDED,
+            Self::Http1ProbeOnly => Flags::HTTP1_PROBE_ONLY.union(Flags::BLOCKS_RETRY),
+            Self::MissingH3CaCertFile | Self::DuplicateQueryKey | Self::UnexpectedResponseBytes => {
+                Flags::BLOCKS_RETRY
+            }
+            Self::ResponseTooLarge { .. } => Flags::RESPONSE_TOO_LARGE.union(Flags::BLOCKS_RETRY),
+            Self::ReplyStatusIdentityMismatch | Self::Permanent => {
+                Flags::PERMANENT.union(Flags::BLOCKS_RETRY)
+            }
+            Self::Retryable => Flags::RETRYABLE,
+            Self::AuthFailed => Flags::AUTH_FAILED.union(Flags::BLOCKS_RETRY),
+            Self::RateLimited => Flags::RATE_LIMITED,
+            Self::ResponseDrainTimeout
+            | Self::InvalidInput(_)
+            | Self::Json(_)
+            | Self::Message(_)
+            | Self::Caused { .. }
+            | Self::Foreign(_) => Flags::EMPTY,
         }
     }
 }
@@ -184,42 +201,21 @@ fn transport_flags(error: &TransportError) -> Flags {
     flags
 }
 
-const fn leaf_flags(kind: &ErrorKind) -> Flags {
-    match kind {
-        ErrorKind::DeadlineExceeded => Flags::DEADLINE_EXCEEDED,
-        ErrorKind::Http1ProbeOnly => Flags::HTTP1_PROBE_ONLY.union(Flags::BLOCKS_RETRY),
-        ErrorKind::MissingH3CaCertFile
-        | ErrorKind::DuplicateQueryKey
-        | ErrorKind::UnexpectedResponseBytes => Flags::BLOCKS_RETRY,
-        ErrorKind::ResponseTooLarge { .. } => Flags::RESPONSE_TOO_LARGE.union(Flags::BLOCKS_RETRY),
-        ErrorKind::ReplyStatusIdentityMismatch | ErrorKind::Permanent => {
-            Flags::PERMANENT.union(Flags::BLOCKS_RETRY)
-        }
-        ErrorKind::Retryable => Flags::RETRYABLE,
-        ErrorKind::AuthFailed => Flags::AUTH_FAILED.union(Flags::BLOCKS_RETRY),
-        ErrorKind::RateLimited => Flags::RATE_LIMITED,
-        _ => Flags::EMPTY,
-    }
+#[derive(Clone, Debug, thiserror::Error)]
+pub struct Error {
+    context: Vec<Cow<'static, str>>,
+    flags: Flags,
+    kind: ErrorKind,
 }
 
-struct ChainDisplay<'a>(&'a Error);
-
-impl fmt::Display for ChainDisplay<'_> {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for prefix in self.0.context.iter().rev() {
+        for prefix in self.context.iter().rev() {
             f.write_str(prefix)?;
             f.write_str(": ")?;
         }
-        fmt::Display::fmt(&self.0.kind, f)
+        fmt::Display::fmt(&self.kind, f)
     }
-}
-
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("{}", ChainDisplay(self))]
-pub struct Error {
-    context: Vec<String>,
-    flags: Flags,
-    kind: ErrorKind,
 }
 
 impl From<ErrorKind> for Error {
@@ -297,7 +293,13 @@ impl Error {
 
     #[must_use]
     pub fn context(mut self, prefix: impl Into<String>) -> Self {
-        self.context.push(prefix.into());
+        self.context.push(Cow::Owned(prefix.into()));
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn static_context(mut self, prefix: &'static str) -> Self {
+        self.context.push(Cow::Borrowed(prefix));
         self
     }
 
@@ -406,8 +408,7 @@ pub fn chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
+        write!(text, ": {cause}").expect("format error source");
         source = cause.source();
     }
     text

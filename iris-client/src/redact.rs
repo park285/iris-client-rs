@@ -48,35 +48,26 @@ pub fn redact(text: &str) -> String {
     redact_cow(text).into_owned()
 }
 
-pub fn redacted_url(raw: &str) -> String {
+pub fn redacted_url(raw: &str) -> Cow<'_, str> {
     let target = raw.trim();
     if target.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    let without_fragment = target.split_once('#').map_or(target, |(head, _)| head);
-    let without_query = without_fragment
-        .split_once('?')
-        .map_or(without_fragment, |(head, _)| head);
-    let stripped = strip_userinfo(without_query);
-    if stripped.trim().is_empty() {
-        if target.contains(['?', '#', '@']) {
-            return "request".to_owned();
-        }
-        return target.to_owned();
+    let url = target
+        .split_once(['?', '#'])
+        .map_or(target, |(head, _)| head);
+    if url.is_empty() {
+        return Cow::Borrowed("request");
     }
-    stripped
-}
-
-fn strip_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+        return Cow::Borrowed(url);
     };
     let authority_end = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(authority_end);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return Cow::Borrowed(url);
+    };
+    Cow::Owned(format!("{scheme}://{host}{path}"))
 }
 
 const fn starts_candidate(byte: u8) -> bool {
