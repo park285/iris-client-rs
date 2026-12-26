@@ -6,7 +6,8 @@ use bytes::Bytes;
 
 use crate::error::Error;
 use crate::hmac::hex;
-use crate::mime::MediaContentType;
+#[cfg(test)]
+use crate::types::MAX_SINGLE_FILE_BYTES;
 use crate::types::ReplyFile;
 
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;
@@ -14,9 +15,6 @@ pub const MAX_MULTIPART_BODY_BYTES: usize = 31 * 1024 * 1024;
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_SINGLE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 30 * 1024 * 1024;
-pub const MAX_SINGLE_FILE_BYTES: usize = 30 * 1024 * 1024;
-const MAX_FILE_NAME_BYTES: usize = 255;
-pub const MAX_FILE_MIME_BYTES: usize = 127;
 
 #[derive(Debug)]
 pub struct Envelope {
@@ -131,28 +129,4 @@ pub fn file_envelope(boundary: &str, metadata: &[u8], file: &ReplyFile) -> Resul
         Bytes::from(format!("\r\n--{boundary}--\r\n")),
     ];
     finish(boundary, metadata.len(), chunks)
-}
-
-pub fn validate_file_name(file_name: &str) -> Result<(), Error> {
-    let invalid = file_name.is_empty()
-        || file_name == "."
-        || file_name == ".."
-        || file_name.len() > MAX_FILE_NAME_BYTES
-        || file_name
-            .chars()
-            .any(|character| character.is_control() || "/\\\";".contains(character));
-    if invalid {
-        return Err(Error::invalid_input("iris: invalid file name"));
-    }
-    Ok(())
-}
-
-pub fn normalize_file_content_type(content_type: &str) -> Result<MediaContentType, Error> {
-    let parsed = MediaContentType::parse(content_type)?;
-    if parsed.as_str().len() > MAX_FILE_MIME_BYTES {
-        return Err(Error::invalid_input(format!(
-            "iris: invalid file content type {content_type:?}"
-        )));
-    }
-    Ok(parsed)
 }

@@ -78,6 +78,8 @@ impl H3Transport {
                 format!("resolve h3 dial addr {authority}"),
                 Some(transport_failure(error)),
             ),
+            Kind::TimedOut => Error::from_kind(ErrorKind::DeadlineExceeded)
+                .context(format!("h3 transport timeout for {authority}")),
             Kind::Unusable => Error::h3_egress_denied(
                 true,
                 Some(transport_failure(error).context(format!("reject h3 dial addr {authority}"))),
