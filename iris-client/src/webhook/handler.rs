@@ -16,9 +16,9 @@ use serde::Serialize;
 use super::content_type;
 use super::lifecycle::{Lifecycle, Slot};
 use super::message::{Message, ParseFailure, WebhookRequest, build_message, parse_request};
-use super::verify::{HeaderError, VerifiedHeaders, header_text};
+use super::verify::{HeaderError, VerifiedHeaders};
 use crate::error::{Error, chain_text};
-use crate::hmac::Signer;
+use crate::hmac::{Signer, header_text};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -210,12 +210,6 @@ impl<A, N> fmt::Debug for Handler<A, N> {
     }
 }
 
-enum NonceError {
-    Duplicate,
-    Unavailable,
-    Closed,
-}
-
 fn error_chain<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
@@ -322,8 +316,10 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         if parts.method != Method::POST {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let signed = VerifiedHeaders::verify(parts, &self.signer, self.replay_window)
-            .map_err(|error| self.header_error_status(error))?;
+        let mut nonce_storage = [0; 96];
+        let signed =
+            VerifiedHeaders::verify(parts, &self.signer, self.replay_window, &mut nonce_storage)
+                .map_err(|error| self.header_error_status(error))?;
         if !is_json_request(parts) {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
@@ -335,12 +331,8 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             .v3_validated
             .fetch_add(1, Ordering::Relaxed);
         let slot = self.lifecycle.enter().ok_or_else(|| self.closed())?;
-        match self.check_nonce(&signed.nonce_key()).await {
-            Ok(()) => Ok((body, signed.message_id, slot)),
-            Err(NonceError::Duplicate) => Err(self.unauthorized()),
-            Err(NonceError::Unavailable) => Err(StatusCode::SERVICE_UNAVAILABLE),
-            Err(NonceError::Closed) => Err(self.closed()),
-        }
+        self.check_nonce(&signed.nonce_key).await?;
+        Ok((body, signed.message_id, slot))
     }
 
     fn header_error_status(&self, error: HeaderError) -> StatusCode {
@@ -376,7 +368,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             })
     }
 
-    async fn check_nonce(&self, key: &str) -> Result<(), NonceError> {
+    async fn check_nonce(&self, key: &str) -> Result<(), StatusCode> {
         let check = async {
             let call = self.nonce_store.is_duplicate(key, self.replay_window * 2);
             match self.nonce_timeout {
@@ -385,12 +377,12 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             }
         };
         let outcome = tokio::select! {
-            () = self.lifecycle.cancelled() => return Err(NonceError::Closed),
+            () = self.lifecycle.cancelled() => return Err(self.closed()),
             outcome = check => outcome,
         };
         let error = match outcome {
             Ok(Ok(false)) => return Ok(()),
-            Ok(Ok(true)) => return Err(NonceError::Duplicate),
+            Ok(Ok(true)) => return Err(self.unauthorized()),
             Ok(Err(error)) => format!("check nonce replay: {}", chain_text(&*error)),
             Err(_) => "check nonce replay: deadline exceeded".to_owned(),
         };
@@ -398,7 +390,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
             error,
             "webhook hmac nonce check failed; the request is rejected with 503 so the sender retransmits instead of dropping it"
         );
-        Err(NonceError::Unavailable)
+        Err(StatusCode::SERVICE_UNAVAILABLE)
     }
 
     fn decode(&self, body: &[u8]) -> Result<WebhookRequest, StatusCode> {
@@ -416,23 +408,16 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
 
     async fn admit(&self, message: &Message, body: &Bytes, _slot: Slot<'_>) -> Option<Admission> {
         let admission = async {
+            let call = self.admitter.admit_message(message, body);
             match self.admit_timeout {
-                Some(timeout) => {
-                    tokio::time::timeout(timeout, self.admitter.admit_message(message, body)).await
-                }
-                None => Ok(self.admitter.admit_message(message, body).await),
+                Some(timeout) => tokio::time::timeout(timeout, call).await,
+                None => Ok(call.await),
             }
         };
-        tokio::select! {
-            () = self.lifecycle.cancelled() => None,
-            result = admission => self.admitted(result),
-        }
-    }
-
-    fn admitted(
-        &self,
-        result: Result<Result<Admission, BoxError>, tokio::time::error::Elapsed>,
-    ) -> Option<Admission> {
+        let result = tokio::select! {
+            () = self.lifecycle.cancelled() => return None,
+            result = admission => result,
+        };
         match result {
             Ok(Ok(admission)) => Some(admission),
             Ok(Err(error)) => {

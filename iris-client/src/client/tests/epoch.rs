@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 
 use super::peer::serve_h3;
 use super::support::{
-    ACCEPTED, Answer, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, TurnAnswer,
-    serve, success_for,
+    ACCEPTED, EPOCH, EPOCH_MISMATCH, NEXT_EPOCH, Recorded, Reply, Server, Turn, serve,
+    serve_protected, success_for,
 };
 use crate::client::request;
 use crate::client::{Client, PATH_REPLY};
@@ -22,6 +22,9 @@ use crate::types::{
     FileOptions, ImageOptions, MediaChunkRequest, MediaKind, QueryRecentMessagesRequest, ReplyFile,
     ReplyMeta, TextOptions,
 };
+
+type Answer = fn() -> Reply;
+type TurnAnswer = fn(&Turn) -> Reply;
 
 fn epoch_document() -> String {
     format!(r#"{{"epoch":"{EPOCH}"}}"#)
@@ -222,17 +225,6 @@ async fn rotating(second_discovery: Answer) -> Server {
     .await
 }
 
-fn assert_replayed(first: &Recorded, second: &Recorded) {
-    assert_eq!(first.body, second.body);
-    assert_eq!(
-        first.headers.get(CONTENT_TYPE),
-        second.headers.get(CONTENT_TYPE)
-    );
-    assert_ne!(first.header(&IRIS_NONCE), second.header(&IRIS_NONCE));
-    assert!(first.signed_under("", EPOCH));
-    assert!(second.signed_under("", NEXT_EPOCH));
-}
-
 #[tokio::test]
 async fn refresh_replays_every_protected_body_under_the_next_epoch() {
     for call in CALLS {
@@ -242,7 +234,15 @@ async fn refresh_replays_every_protected_body_under_the_next_epoch() {
         }
         let protected = server.protected();
         assert_eq!((server.discoveries(), protected.len()), (2, 2), "{call:?}");
-        assert_replayed(&protected[0], &protected[1]);
+        let (first, second) = (&protected[0], &protected[1]);
+        assert_eq!(first.body, second.body);
+        assert_eq!(
+            first.headers.get(CONTENT_TYPE),
+            second.headers.get(CONTENT_TYPE)
+        );
+        assert_ne!(first.header(&IRIS_NONCE), second.header(&IRIS_NONCE));
+        assert!(first.signed_under("", EPOCH));
+        assert!(second.signed_under("", NEXT_EPOCH));
     }
 }
 
@@ -266,14 +266,7 @@ async fn failed_refresh_is_not_sent_for_every_call() {
 }
 
 async fn answering(answer: TurnAnswer) -> Server {
-    serve(move |turn: Turn| async move {
-        if turn.request.is_discovery() {
-            Reply::epoch(EPOCH)
-        } else {
-            answer(&turn)
-        }
-    })
-    .await
+    serve_protected(move |turn| ready(answer(&turn))).await
 }
 
 async fn keyed_send(server: &Server) -> Result<(), Error> {
@@ -581,7 +574,7 @@ async fn deadline_after_signing_prevents_dispatch() {
         })
     });
     let client = server.client();
-    let call = request::Call::json(PATH_REPLY, &"outgoing", false).expect("prepare");
+    let call = request::Call::json(PATH_REPLY, &"outgoing", false, 0).expect("prepare");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let signed = client.inner.sign(&call, deadline).await.expect("sign");
     tokio::time::pause();
@@ -602,7 +595,7 @@ async fn deadline_after_signing_prevents_dispatch() {
 async fn close_after_signing_refuses_dispatch_on_a_clone() {
     let server = discovering(|| Reply::epoch(EPOCH)).await;
     let client = server.client();
-    let call = request::Call::json(PATH_REPLY, &"outgoing", false).expect("prepare");
+    let call = request::Call::json(PATH_REPLY, &"outgoing", false, 0).expect("prepare");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let signed = client.inner.sign(&call, deadline).await.expect("sign");
     client.clone().close().await;

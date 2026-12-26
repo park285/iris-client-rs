@@ -18,10 +18,10 @@ use http_body_util::BodyExt;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-pub use self::h3::{H3Settings, H3Transport};
-pub use self::http1::Http1Transport;
+pub use self::h3::H3Transport;
 use crate::endpoint::BaseEndpoint;
 use crate::error::{Error, ErrorKind};
+use crate::multipart::MultipartBody;
 pub use iris_h3::{DialGuard, GuardError, GuardFuture};
 
 pub struct Outgoing<'a> {
@@ -42,7 +42,7 @@ impl<'a> Outgoing<'a> {
     }
 
     fn into_message(self, prefix: &str) -> Result<Request<Chunks>, Error> {
-        let uri = Uri::try_from(format!("{prefix}{}", self.target))
+        let uri = Uri::try_from([prefix, self.target].concat())
             .map_err(|error| Error::caused("build iris request", error))?;
         let length = self.body.remaining();
         let mut message = Request::new(self.body);
@@ -61,36 +61,14 @@ impl<'a> Outgoing<'a> {
 #[derive(Clone)]
 pub enum Chunks {
     Single(Option<Bytes>),
-    Multipart {
-        parts: std::vec::IntoIter<Bytes>,
-        remaining: u64,
-    },
+    Multipart { body: MultipartBody, remaining: u64 },
 }
 
 impl Chunks {
-    pub fn multipart(chunks: Vec<Bytes>) -> Self {
-        let length = chunks.iter().map(Bytes::len).sum::<usize>();
-        Self::Multipart {
-            parts: chunks.into_iter(),
-            remaining: u64::try_from(length).unwrap_or(u64::MAX),
-        }
-    }
-
     fn remaining(&self) -> u64 {
         match self {
             Self::Single(data) => data.as_ref().map_or(0, |bytes| bytes.len() as u64),
             Self::Multipart { remaining, .. } => *remaining,
-        }
-    }
-
-    fn next(&mut self) -> Option<Bytes> {
-        match self {
-            Self::Single(data) => data.take(),
-            Self::Multipart { parts, remaining } => {
-                let chunk = parts.next()?;
-                *remaining -= chunk.len() as u64;
-                Some(chunk)
-            }
         }
     }
 }
@@ -99,11 +77,18 @@ impl http_body::Body for Chunks {
     type Data = Bytes;
     type Error = Infallible;
 
+    #[inline]
     fn poll_frame(
         self: Pin<&mut Self>,
         _context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Poll::Ready(self.get_mut().next().map(|chunk| Ok(Frame::data(chunk))))
+        let chunk = match self.get_mut() {
+            Self::Single(data) => data.take(),
+            Self::Multipart { body, remaining } => body
+                .next()
+                .inspect(|chunk| *remaining -= chunk.len() as u64),
+        };
+        Poll::Ready(chunk.map(|data| Ok(Frame::data(data))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -115,7 +100,7 @@ impl http_body::Body for Chunks {
     }
 }
 
-type FramePoll = Poll<Option<Result<Frame<Bytes>, Error>>>;
+type Driver = DropGuard<JoinHandle<()>, fn(JoinHandle<()>)>;
 
 pub struct Incoming {
     pub status: u16,
@@ -123,9 +108,21 @@ pub struct Incoming {
     pub body: Body,
 }
 
+pub fn content_length(headers: &HeaderMap) -> Option<usize> {
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let length = values.next()?;
+    if values.next().is_some() || !length.as_bytes().iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    length.to_str().ok()?.parse().ok()
+}
+
 pub enum Body {
-    H3(Box<h3::Stream>),
-    Http1(http1::Stream),
+    H3(Box<iris_h3::RecvBody>),
+    Http1 {
+        stream: hyper::body::Incoming,
+        _driver: Driver,
+    },
 }
 
 impl Body {
@@ -143,31 +140,38 @@ impl http_body::Body for Body {
     type Data = Bytes;
     type Error = Error;
 
-    fn poll_frame(self: Pin<&mut Self>, context: &mut Context<'_>) -> FramePoll {
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
         match self.get_mut() {
-            Self::H3(stream) => stream.poll_frame(context),
-            Self::Http1(stream) => stream.poll_frame(context),
+            Self::H3(stream) => Pin::new(stream)
+                .poll_frame(context)
+                .map_err(transport_failure),
+            Self::Http1 { stream, .. } => Pin::new(stream)
+                .poll_frame(context)
+                .map_err(transport_failure),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::H3(stream) => stream.size_hint(),
-            Self::Http1(stream) => stream.size_hint(),
+            Self::Http1 { stream, .. } => stream.size_hint(),
         }
     }
 }
 
 pub enum Transport {
     H3(Box<H3Transport>),
-    Http1(Http1Transport),
+    Http1,
 }
 
 impl fmt::Debug for Transport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::H3(_) => f.write_str("Transport::H3"),
-            Self::Http1(_) => f.write_str("Transport::Http1"),
+            Self::Http1 => f.write_str("Transport::Http1"),
         }
     }
 }
@@ -183,15 +187,9 @@ impl Transport {
             check_send_deadline(deadline)?;
             match self {
                 Self::H3(transport) => transport.send(base, request, deadline).await,
-                Self::Http1(transport) => transport.send(base, request, deadline).await,
+                Self::Http1 => http1::send(base, request, deadline).await,
             }
         })
-    }
-
-    pub(crate) async fn close(&self) {
-        if let Self::H3(transport) = self {
-            transport.close().await;
-        }
     }
 }
 
@@ -212,12 +210,6 @@ pub async fn bounded<T>(
     tokio::time::timeout_at(deadline, future)
         .await
         .unwrap_or_else(|_| Err(Error::from_kind(ErrorKind::DeadlineExceeded)))
-}
-
-pub type Driver = DropGuard<JoinHandle<()>, fn(JoinHandle<()>)>;
-
-pub fn spawn_driver(task: impl Future<Output = ()> + Send + 'static) -> Driver {
-    DropGuard::new(tokio::spawn(task), |handle| handle.abort())
 }
 
 pub fn transport_failure(error: impl std::error::Error + Send + Sync + 'static) -> Error {

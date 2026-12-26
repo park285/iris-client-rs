@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{
-    Error, ErrorKind, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
+    Error, ErrorKind, Flags, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, TransportError, chain_text,
 };
@@ -12,6 +12,112 @@ fn http(status: u16, code: Option<&str>) -> Error {
 
 fn transport(idempotent: bool, cause: Option<Error>) -> Error {
     Error::transport(TransportError::new("post", "/reply", idempotent, cause))
+}
+
+#[test]
+fn every_error_kind_keeps_its_exact_flags() {
+    let blocked = Flags::BLOCKS_RETRY;
+    let permanent = Flags::PERMANENT.union(blocked);
+    let invalid_json = jsonv::Syntax::STRICT.validate_bytes(b"{").unwrap_err();
+    let cases = [
+        (http(399, None), blocked),
+        (http(400, None), permanent),
+        (http(401, None), permanent.union(Flags::AUTH_FAILED)),
+        (http(403, None), permanent.union(Flags::AUTH_FAILED)),
+        (
+            http(401, Some("AUTH_EPOCH_MISMATCH")),
+            Flags::RETRYABLE.union(Flags::NOT_SENT),
+        ),
+        (http(429, None), Flags::RETRYABLE.union(Flags::RATE_LIMITED)),
+        (http(500, None), Flags::RETRYABLE),
+        (transport(false, None), Flags::TRANSPORT),
+        (
+            transport(true, None),
+            Flags::TRANSPORT.union(Flags::RETRYABLE),
+        ),
+        (Error::not_sent("", None), Flags::NOT_SENT),
+        (Error::closed(None), Flags::CLOSED.union(blocked)),
+        (
+            Error::h3_egress_denied(false, None),
+            Flags::H3_EGRESS_DENIED.union(blocked),
+        ),
+        (
+            Error::from(ErrorKind::DeadlineExceeded),
+            Flags::DEADLINE_EXCEEDED,
+        ),
+        (
+            Error::from(ErrorKind::Http1ProbeOnly),
+            Flags::HTTP1_PROBE_ONLY.union(blocked),
+        ),
+        (Error::from(ErrorKind::MissingH3CaCertFile), blocked),
+        (Error::from(ErrorKind::DuplicateQueryKey), blocked),
+        (
+            Error::from(ErrorKind::ResponseTooLarge { limit: Some(8) }),
+            Flags::RESPONSE_TOO_LARGE.union(blocked),
+        ),
+        (Error::from(ErrorKind::ResponseDrainTimeout), Flags::EMPTY),
+        (Error::from(ErrorKind::UnexpectedResponseBytes), blocked),
+        (
+            Error::from(ErrorKind::ReplyStatusIdentityMismatch),
+            permanent,
+        ),
+        (Error::invalid_input("input"), Flags::EMPTY),
+        (Error::json(invalid_json), Flags::EMPTY),
+        (Error::from(ErrorKind::Retryable), Flags::RETRYABLE),
+        (Error::from(ErrorKind::Permanent), permanent),
+        (
+            Error::from(ErrorKind::AuthFailed),
+            Flags::AUTH_FAILED.union(blocked),
+        ),
+        (Error::from(ErrorKind::RateLimited), Flags::RATE_LIMITED),
+        (Error::message("message"), Flags::EMPTY),
+        (Error::caused("opaque", http(500, None)), Flags::EMPTY),
+        (Error::foreign(http(400, None)), Flags::EMPTY),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.flags, expected, "{error:?}");
+    }
+}
+
+#[test]
+fn wrappers_preserve_cause_identity_and_override_only_delivery_and_retry() {
+    let limited = || Some(transport(true, Some(http(429, None))));
+    let blocked = Flags::RATE_LIMITED.union(Flags::BLOCKS_RETRY);
+    for (error, expected) in [
+        (
+            Error::not_sent("dispatch", limited()),
+            Flags::RATE_LIMITED
+                .union(Flags::NOT_SENT)
+                .union(Flags::RETRYABLE),
+        ),
+        (
+            Error::closed(limited()),
+            blocked.union(Flags::CLOSED).union(Flags::TRANSPORT),
+        ),
+        (
+            Error::h3_egress_denied(false, limited()),
+            blocked
+                .union(Flags::H3_EGRESS_DENIED)
+                .union(Flags::TRANSPORT),
+        ),
+        (
+            Error::h3_egress_denied(true, limited()),
+            blocked
+                .union(Flags::H3_EGRESS_DENIED)
+                .union(Flags::NOT_SENT),
+        ),
+        (
+            Error::not_sent("", Some(Error::closed(limited()))),
+            blocked.union(Flags::CLOSED).union(Flags::NOT_SENT),
+        ),
+    ] {
+        assert_eq!(error.flags, expected, "{error:?}");
+        assert_eq!(error.http_error().map(HttpError::status), Some(429));
+        assert_eq!(
+            error.transport_error().map(TransportError::op),
+            Some("post")
+        );
+    }
 }
 
 #[test]
@@ -376,6 +482,26 @@ fn wrapped_error_kinds_format_without_redundant_prefixes() {
         (
             Error::h3_egress_denied(true, Some(Error::message("blocked"))),
             "blocked",
+        ),
+        (
+            Error::from(ErrorKind::ResponseTooLarge { limit: None }),
+            "iris: response body exceeds maximum allowed size",
+        ),
+        (
+            Error::from(ErrorKind::ResponseTooLarge { limit: Some(8) }),
+            "iris: response body exceeds maximum allowed size (limit 8 bytes)",
+        ),
+        (
+            Error::transport(TransportError::new("  ", "", true, None)),
+            "iris transport transport",
+        ),
+        (
+            Error::transport(TransportError::new("  get ", "", true, None)),
+            "iris transport get",
+        ),
+        (
+            Error::transport(TransportError::new("", " /rooms ", true, None)),
+            "iris transport /rooms",
         ),
     ];
     for (error, expected) in cases {

@@ -20,6 +20,7 @@ use super::{
 };
 use crate::hmac::{IRIS_MESSAGE_ID, IRIS_SIGNATURE_VERSION};
 use crate::webhook::decode_message;
+use crate::webhook::tests::payload_vectors;
 use crate::webhooksign::sign_with;
 
 #[tokio::test]
@@ -226,7 +227,7 @@ async fn message_identity_must_match_between_header_and_body() {
             .await,
         StatusCode::OK
     );
-    assert_eq!(fixture.admissions()[0].0.json.message_id, "message-1");
+    assert_eq!(fixture.take_admission().0.json.message_id, "message-1");
     for id in [
         "a".repeat(256),
         "kakao-log-g1-1000000000001-alerts/main".to_owned(),
@@ -238,7 +239,7 @@ async fn message_identity_must_match_between_header_and_body() {
                 .await,
             StatusCode::OK
         );
-        assert_eq!(fixture.admissions()[0].0.json.message_id, id);
+        assert_eq!(fixture.take_admission().0.json.message_id, id);
     }
 }
 
@@ -284,7 +285,7 @@ async fn event_payload_cap_is_enforced_inside_the_body_limit() {
         fixture.status(signed(within, "evt-ok", "evt-ok")).await,
         StatusCode::OK
     );
-    assert_eq!(fixture.admissions().len(), 1);
+    assert_eq!(fixture.admission_count(), 1);
 }
 
 #[tokio::test]
@@ -313,25 +314,13 @@ async fn nonce_store_failures_return_unavailable_without_unauthorized() {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PayloadVector {
-    name: String,
-    payload_json: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct VectorIdentity {
     message_id: String,
 }
 
 #[tokio::test]
 async fn iris_payload_vectors_round_trip_through_admission() {
-    let vectors: Vec<PayloadVector> = serde_json::from_str(include_str!(
-        "../../../../testdata/webhook_payload_vectors.json"
-    ))
-    .expect("vectors");
-    assert!(!vectors.is_empty());
-    for vector in vectors {
+    for vector in payload_vectors() {
         let identity: VectorIdentity =
             serde_json::from_str(&vector.payload_json).expect("identity");
         let fixture = Fixture::new();
@@ -342,7 +331,7 @@ async fn iris_payload_vectors_round_trip_through_admission() {
             "{}",
             vector.name
         );
-        let (message, body) = fixture.admissions().remove(0);
+        let (message, body) = fixture.take_admission();
         assert_eq!(
             body.as_ref(),
             vector.payload_json.as_bytes(),

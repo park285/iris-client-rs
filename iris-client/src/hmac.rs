@@ -1,13 +1,15 @@
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::digest::{Digest, SHA256, digest};
 use aws_lc_rs::hmac;
-use http::HeaderName;
+use http::{HeaderName, HeaderValue};
 
 use crate::error::Error;
 
@@ -31,6 +33,52 @@ pub const IRIS_SIGNATURE_VERSION: HeaderName = HeaderName::from_static("x-iris-s
 
 pub const MAX_MESSAGE_ID_BYTES: usize = 256;
 
+struct Canonical<'a> {
+    bytes: &'a mut [u8],
+    len: usize,
+}
+
+impl Canonical<'_> {
+    fn with_capacity<R>(capacity: usize, fill: impl FnOnce(&mut Canonical<'_>) -> R) -> R {
+        let mut inline = [0; 512];
+        let mut large;
+        let bytes = if capacity <= inline.len() {
+            &mut inline[..]
+        } else {
+            large = vec![0; capacity];
+            &mut large[..]
+        };
+        fill(&mut Canonical { bytes, len: 0 })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn push(&mut self, text: &str) -> &mut [u8] {
+        let start = self.len;
+        self.len += text.len();
+        let field = &mut self.bytes[start..self.len];
+        field.copy_from_slice(text.as_bytes());
+        field
+    }
+
+    fn request(&mut self, method: &str, fields: &[&str]) {
+        self.push(method).make_ascii_uppercase();
+        for field in fields {
+            self.push("\n");
+            self.push(field);
+        }
+    }
+}
+
+impl fmt::Write for Canonical<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push(text);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Transcript<'a> {
     pub method: &'a str,
@@ -41,21 +89,22 @@ pub struct Transcript<'a> {
 }
 
 impl Transcript<'_> {
-    pub fn sign(&self, signer: &Signer) -> String {
-        signer.sign(&self.canonical())
+    pub fn sign(&self, signer: &Signer) -> [u8; 64] {
+        self.canonical(|message| signer.sign(message))
     }
 
-    fn canonical(&self) -> String {
+    fn canonical<R>(&self, use_message: impl FnOnce(&[u8]) -> R) -> R {
         let fields = [self.target, self.timestamp, self.nonce, self.body_sha256];
-        let mut message = String::with_capacity(self.method.len() + field_bytes(&fields));
-        push_request(&mut message, self.method, &fields);
-        message
+        Canonical::with_capacity(self.method.len() + field_bytes(&fields), |message| {
+            message.request(self.method, &fields);
+            use_message(message.as_bytes())
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct WebhookTranscript<'a> {
-    pub authority: &'a str,
+    pub authority: ParsedAuthority<'a>,
     pub method: &'a str,
     pub target: &'a str,
     pub timestamp: &'a str,
@@ -65,50 +114,61 @@ pub struct WebhookTranscript<'a> {
 }
 
 impl WebhookTranscript<'_> {
-    pub fn sign(&self, signer: &Signer) -> Result<String, AuthorityError> {
-        Ok(signer.sign(&self.canonical()?))
+    pub fn sign(&self, signer: &Signer) -> [u8; 64] {
+        self.canonical(|message, _| signer.sign(message))
     }
 
-    fn canonical(&self) -> Result<String, AuthorityError> {
-        let authority = parse_authority(self.authority)?;
-        let fields = [self.target, self.timestamp, self.nonce, self.message_id];
-        let mut message = String::with_capacity(
-            SIGNATURE_VERSION_V3.len()
-                + self.authority.len()
-                + self.method.len()
-                + field_bytes(&fields)
-                + self.body_sha256.len()
-                + 3,
-        );
-        message.push_str(SIGNATURE_VERSION_V3);
-        message.push('\n');
-        authority.append_to(&mut message);
-        message.push('\n');
-        push_request(&mut message, self.method, &fields);
-        message.push('\n');
-        push_lowercase(&mut message, self.body_sha256);
-        Ok(message)
+    pub fn verified_nonce_key<'k>(
+        &self,
+        signer: &Signer,
+        signature: &str,
+        storage: &'k mut [u8],
+    ) -> Option<Cow<'k, str>> {
+        self.canonical(|message, nonce_key| {
+            let expected = signer.sign(message);
+            verify_slices_are_equal(signature.as_bytes(), &expected).ok()?;
+            let key = if let Some(short) = storage.get_mut(..nonce_key.len()) {
+                short.copy_from_slice(nonce_key);
+                Cow::Borrowed(std::str::from_utf8(short).expect("nonce key is UTF-8"))
+            } else {
+                Cow::Owned(
+                    std::str::from_utf8(nonce_key)
+                        .expect("nonce key is UTF-8")
+                        .to_owned(),
+                )
+            };
+            Some(key)
+        })
+    }
+
+    fn canonical<R>(&self, use_message: impl FnOnce(&[u8], &[u8]) -> R) -> R {
+        let fields = [self.target, self.timestamp, self.nonce];
+        let capacity = SIGNATURE_VERSION_V3.len()
+            + self.authority.max_len()
+            + self.method.len()
+            + field_bytes(&fields)
+            + self.message_id.len()
+            + self.body_sha256.len()
+            + 4;
+        Canonical::with_capacity(capacity, |message| {
+            message.push(SIGNATURE_VERSION_V3);
+            message.push("\n");
+            self.authority.append_to(message);
+            message.push("\n");
+            let start = message.len;
+            message.request(self.method, &fields);
+            let key = start..message.len;
+            message.push("\n");
+            message.push(self.message_id);
+            message.push("\n");
+            message.push(self.body_sha256).make_ascii_lowercase();
+            use_message(message.as_bytes(), &message.bytes[key])
+        })
     }
 }
 
 fn field_bytes(fields: &[&str]) -> usize {
     fields.iter().map(|field| field.len() + 1).sum()
-}
-
-fn push_request(message: &mut String, method: &str, fields: &[&str]) {
-    let start = message.len();
-    message.push_str(method);
-    message[start..].make_ascii_uppercase();
-    for field in fields {
-        message.push('\n');
-        message.push_str(field);
-    }
-}
-
-fn push_lowercase(message: &mut String, text: &str) {
-    let start = message.len();
-    message.push_str(text);
-    message[start..].make_ascii_lowercase();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,31 +221,75 @@ impl Signer {
         }
     }
 
-    pub fn sign(&self, canonical: &str) -> String {
-        hex(hmac::sign(&self.key, canonical.as_bytes()).as_ref())
+    pub fn sign(&self, canonical: &[u8]) -> [u8; 64] {
+        let tag = hmac::sign(&self.key, canonical);
+        let mut signature = [0; 64];
+        write_hex(tag.as_ref(), &mut signature);
+        signature
     }
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    push_hex(&mut text, bytes);
-    text
+const fn hex_pair(byte: u8) -> [u8; 2] {
+    const fn digit(nibble: u8) -> u8 {
+        if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + (nibble - 10)
+        }
+    }
+    [digit(byte >> 4), digit(byte & 15)]
 }
 
-pub fn push_hex(text: &mut String, bytes: &[u8]) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+pub fn digest_hex(hash: &Digest) -> [u8; 64] {
+    let mut output = [0; 64];
+    write_hex(hash.as_ref(), &mut output);
+    output
+}
+
+pub fn sha256_hex_into<'a>(body: &[u8], output: &'a mut [u8; 64]) -> &'a str {
+    if body.is_empty() {
+        return EMPTY_BODY_SHA256_HEX;
     }
+    hex_into(digest(&SHA256, body).as_ref(), output)
+}
+
+fn write_hex(bytes: &[u8], output: &mut [u8]) {
+    assert_eq!(output.len(), 2 * bytes.len());
+    let (pairs, _) = output.as_chunks_mut::<2>();
+    for (pair, &byte) in pairs.iter_mut().zip(bytes) {
+        *pair = hex_pair(byte);
+    }
+}
+
+pub fn hex_into<'a>(bytes: &[u8], output: &'a mut [u8]) -> &'a str {
+    write_hex(bytes, output);
+    std::str::from_utf8(output).expect("hexadecimal digits are ASCII")
 }
 
 pub fn sha256_hex(body: &[u8]) -> String {
-    if body.is_empty() {
-        return EMPTY_BODY_SHA256_HEX.to_owned();
-    }
-    hex(digest(&SHA256, body).as_ref())
+    sha256_hex_into(body, &mut [0; 64]).to_owned()
 }
+
+pub fn header_text(value: &HeaderValue) -> Option<&str> {
+    std::str::from_utf8(value.as_bytes()).ok()
+}
+
+const HOST_BYTES: [bool; 256] = {
+    let mut allowed = [false; 256];
+    let mut byte = 0_u8;
+    while byte.is_ascii() {
+        allowed[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+        byte += 1;
+    }
+    allowed
+};
+
+const MESSAGE_ID_BYTES: [bool; 256] = {
+    let mut allowed = HOST_BYTES;
+    allowed[b':' as usize] = true;
+    allowed[b'/' as usize] = true;
+    allowed
+};
 
 pub fn normalize_message_id(raw: &str) -> Option<&str> {
     let message_id = raw.trim();
@@ -194,36 +298,52 @@ pub fn normalize_message_id(raw: &str) -> Option<&str> {
     }
     message_id
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+        .all(|byte| MESSAGE_ID_BYTES[usize::from(byte)])
         .then_some(message_id)
 }
 
-pub fn same_authority(left: &str, right: &str) -> bool {
-    let (Ok(left), Ok(right)) = (parse_authority(left), parse_authority(right)) else {
-        return false;
-    };
-    left.port == right.port && hosts_equal(&left.host, &right.host)
+pub fn validate_authority(authority: &str) -> Result<ParsedAuthority<'_>, Error> {
+    parse_authority(authority).map_err(|error| Error::invalid_input(error.to_string()))
 }
 
-pub fn validate_authority(authority: &str) -> Result<(), Error> {
-    parse_authority(authority)
-        .map(|_| ())
-        .map_err(|error| Error::invalid_input(error.to_string()))
-}
-
+#[derive(Clone, Copy, Debug)]
 enum ParsedHost<'a> {
     Ipv6(Ipv6Addr),
     Ipv4(Ipv4Addr),
     Name(&'a str),
 }
 
-struct ParsedAuthority<'a> {
+#[derive(Clone, Copy, Debug)]
+pub struct ParsedAuthority<'a> {
     host: ParsedHost<'a>,
     port: Option<NonZeroU16>,
 }
 
+impl PartialEq for ParsedAuthority<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.port == other.port
+            && match (&self.host, &other.host) {
+                (ParsedHost::Ipv6(a), ParsedHost::Ipv6(b)) => a == b,
+                (ParsedHost::Ipv4(a), ParsedHost::Ipv4(b)) => a == b,
+                (ParsedHost::Name(a), ParsedHost::Name(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ParsedAuthority<'_> {}
+
 impl ParsedAuthority<'_> {
-    fn append_to(&self, message: &mut String) {
+    const fn max_len(&self) -> usize {
+        let host_len = match self.host {
+            ParsedHost::Name(host) => host.len(),
+            ParsedHost::Ipv4(_) => 15,
+            ParsedHost::Ipv6(_) => 41,
+        };
+        host_len + if self.port.is_some() { 6 } else { 0 }
+    }
+
+    fn append_to(&self, message: &mut Canonical<'_>) {
         match self.host {
             ParsedHost::Ipv6(address) => {
                 let _ = write!(message, "[{address}]");
@@ -231,97 +351,61 @@ impl ParsedAuthority<'_> {
             ParsedHost::Ipv4(address) => {
                 let _ = write!(message, "{address}");
             }
-            ParsedHost::Name(host) => push_lowercase(message, host),
+            ParsedHost::Name(host) => message.push(host).make_ascii_lowercase(),
         }
         if let Some(port) = self.port {
-            let _ = write!(message, ":{port}");
+            message.push(":");
+            message.push(port.get().format_into(&mut fmt::NumBuffer::new()));
         }
     }
 }
 
-fn hosts_equal(left: &ParsedHost<'_>, right: &ParsedHost<'_>) -> bool {
-    match (left, right) {
-        (ParsedHost::Ipv6(a), ParsedHost::Ipv6(b)) => a == b,
-        (ParsedHost::Ipv4(a), ParsedHost::Ipv4(b)) => a == b,
-        (ParsedHost::Name(a), ParsedHost::Name(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
-    }
-}
-
-fn parse_authority(authority: &str) -> Result<ParsedAuthority<'_>, AuthorityError> {
+pub fn parse_authority(authority: &str) -> Result<ParsedAuthority<'_>, AuthorityError> {
     if authority.is_empty() || authority.trim() != authority {
         return Err(AuthorityError::SurroundingWhitespace);
     }
-    let parts = split_authority(authority)?;
-    let host = parse_host(parts.host, parts.bracketed)?;
-    let Some(port) = parts.port else {
-        return Ok(ParsedAuthority { host, port: None });
-    };
-    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(AuthorityError::InvalidPort);
-    }
-    let number: NonZeroU16 = port.parse().map_err(|_| AuthorityError::InvalidPort)?;
-    Ok(ParsedAuthority {
-        host,
-        port: Some(number),
-    })
-}
-
-struct AuthorityParts<'a> {
-    host: &'a str,
-    port: Option<&'a str>,
-    bracketed: bool,
-}
-
-fn split_authority(authority: &str) -> Result<AuthorityParts<'_>, AuthorityError> {
-    if let Some(rest) = authority.strip_prefix('[') {
-        let closing = rest
-            .find(']')
-            .filter(|index| *index > 0)
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, suffix) = rest
+            .split_once(']')
+            .filter(|(host, _)| !host.is_empty())
             .ok_or(AuthorityError::InvalidBracketedHost)?;
-        let host = &rest[..closing];
-        let suffix = &rest[closing + 1..];
         let port = match suffix.strip_prefix(':') {
             _ if suffix.is_empty() => None,
             Some(port) if !port.is_empty() => Some(port),
             _ => return Err(AuthorityError::InvalidBracketedSuffix),
         };
-        return Ok(AuthorityParts {
-            host,
-            port,
-            bracketed: true,
-        });
-    }
-    if authority.contains(['[', ']']) {
-        return Err(AuthorityError::UnmatchedBrackets);
-    }
-    let (host, port) = match authority.split_once(':') {
-        None => (authority, None),
-        Some((_, rest)) if rest.contains(':') => return Err(AuthorityError::UnbracketedIpv6),
-        Some((host, port)) => (host, Some(port)),
+        let address: Ipv6Addr = host.parse().map_err(|_| AuthorityError::InvalidIpv6Host)?;
+        (ParsedHost::Ipv6(address), port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err(AuthorityError::UnmatchedBrackets);
+        }
+        let (host, port) = match authority.split_once(':') {
+            None => (authority, None),
+            Some((_, rest)) if rest.contains(':') => return Err(AuthorityError::UnbracketedIpv6),
+            Some((host, port)) => (host, Some(port)),
+        };
+        if host.is_empty() || port.is_some_and(str::is_empty) {
+            return Err(AuthorityError::EmptyHostOrPort);
+        }
+        (parse_host(host)?, port)
     };
-    if host.is_empty() || port.is_some_and(str::is_empty) {
-        return Err(AuthorityError::EmptyHostOrPort);
-    }
-    Ok(AuthorityParts {
-        host,
-        port,
-        bracketed: false,
-    })
+    let port = match port {
+        None => None,
+        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => Some(
+            port.parse::<NonZeroU16>()
+                .map_err(|_| AuthorityError::InvalidPort)?,
+        ),
+        Some(_) => return Err(AuthorityError::InvalidPort),
+    };
+    Ok(ParsedAuthority { host, port })
 }
 
-fn parse_host(host: &str, bracketed: bool) -> Result<ParsedHost<'_>, AuthorityError> {
-    if bracketed {
-        let address: Ipv6Addr = host.parse().map_err(|_| AuthorityError::InvalidIpv6Host)?;
-        return Ok(ParsedHost::Ipv6(address));
-    }
+fn parse_host(host: &str) -> Result<ParsedHost<'_>, AuthorityError> {
     if let Ok(address) = host.parse::<Ipv4Addr>() {
         return Ok(ParsedHost::Ipv4(address));
     }
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
-    {
+    if host.bytes().all(|byte| HOST_BYTES[usize::from(byte)]) {
         return Ok(ParsedHost::Name(host));
     }
     Err(AuthorityError::InvalidHost)

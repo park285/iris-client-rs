@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::RETRY_AFTER;
 
-use super::support::{ACCEPTED, Answer, Reply, Server, Turn, serve_protected};
+use super::support::{ACCEPTED, Reply, Server, serve_protected};
 use crate::error::{
     Error, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
@@ -27,19 +27,15 @@ async fn send(server: &Server, options: &TextOptions) -> Result<ReplyAcceptedRes
         .await
 }
 
-async fn first_attempt_aborts(answer: Answer) -> Server {
-    serve_protected(move |turn: Turn| async move {
+async fn first_attempt_aborts() -> Server {
+    serve_protected(|turn| async move {
         if turn.attempt == 1 {
             Reply::Abort
         } else {
-            answer()
+            Reply::json(200, ACCEPTED)
         }
     })
     .await
-}
-
-fn accepted() -> Reply {
-    Reply::json(200, ACCEPTED)
 }
 
 #[tokio::test]
@@ -76,11 +72,11 @@ async fn non_success_statuses_are_errors() {
 
 #[tokio::test]
 async fn transport_failure_is_retryable_only_with_client_request_id() {
-    let keyed_server = first_attempt_aborts(accepted).await;
+    let keyed_server = first_attempt_aborts().await;
     let error = send(&keyed_server, &keyed()).await.expect_err("aborted");
     assert!(error.is_transport() && error.is_retryable(), "{error}");
     assert_eq!(keyed_server.attempts(), 1);
-    let bare_server = first_attempt_aborts(accepted).await;
+    let bare_server = first_attempt_aborts().await;
     let error = send(&bare_server, &TextOptions::default())
         .await
         .expect_err("aborted");
@@ -96,7 +92,7 @@ async fn file_replies_are_sent_once() {
         Bytes::from_static(b"payload"),
     )
     .expect("file");
-    let server = first_attempt_aborts(accepted).await;
+    let server = first_attempt_aborts().await;
     let error = server
         .client()
         .send_file(

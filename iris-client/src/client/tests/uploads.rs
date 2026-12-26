@@ -5,7 +5,7 @@ use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use serde_json::json;
 
 use super::support::{ACCEPTED, Recorded, Reply, Server, constant, multipart, serve_protected};
-use crate::error::chain_text;
+use crate::error::{ErrorKind, chain_text};
 use crate::hmac::sha256_hex;
 use crate::mime::MediaContentType;
 use crate::types::{
@@ -101,7 +101,7 @@ async fn rich_text_keeps_exact_64_bit_mention_ids() {
         .await
         .expect("accepted");
     let request = last(&server);
-    let body = String::from_utf8(request.body.to_vec()).expect("utf-8");
+    let body = std::str::from_utf8(&request.body).expect("utf-8");
     assert!(body.contains(r#""userId":9007199254740993"#), "{body}");
     let value = request.json();
     assert_eq!(
@@ -179,6 +179,41 @@ async fn image_format_errors_precede_transport() {
 }
 
 #[tokio::test]
+async fn full_batch_reports_payload_errors_before_the_first_unknown_format() {
+    let server = accepting().await;
+    let client = server.client();
+    let mut images: [_; 8] = std::array::from_fn(|_| Bytes::from_static(PNG));
+    let meta = ReplyMeta::new();
+    for index in [7, 2] {
+        images[index] = Bytes::from_static(b"invalid");
+        let error = client
+            .send_multiple_images("room-a", &images, &meta)
+            .await
+            .expect_err("unknown format");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::InvalidInput(message) if message == "iris: unrecognized image format"
+        ));
+        assert_eq!(
+            chain_text(&error),
+            format!(
+                "send iris multiple images: validate image content type: image {index}: iris: unrecognized image format"
+            )
+        );
+    }
+    images[7] = Bytes::new();
+    let error = client
+        .send_multiple_images("room-a", &images, &meta)
+        .await
+        .expect_err("empty image");
+    assert_eq!(
+        chain_text(&error),
+        "send iris multiple images: validate image payload: iris: image 7 is empty"
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn image_magic_bytes_distinguish_mp4_from_other_isobmff_and_truncated_headers() {
     let server = accepting().await;
     let client = server.client();
@@ -226,7 +261,8 @@ async fn image_magic_bytes_distinguish_mp4_from_other_isobmff_and_truncated_head
             )
             .await
             .expect("accepted signature");
-        let parts = multipart(&last(&server));
+        let request = last(&server);
+        let parts = multipart(&request);
         assert_eq!(parts[1].header("Content-Type"), Some(expected_mime));
     }
 }
@@ -301,7 +337,8 @@ async fn explicit_mp4_content_type_is_preserved() {
         )
         .await
         .expect("accepted");
-    let parts = multipart(&last(&server));
+    let request = last(&server);
+    let parts = multipart(&request);
     assert_eq!(
         parts[0].json()["images"][0]["contentType"],
         json!("video/mp4")
@@ -310,21 +347,48 @@ async fn explicit_mp4_content_type_is_preserved() {
 }
 
 #[tokio::test]
-async fn multiple_images_keep_order_and_thread() {
+async fn one_image_batch_preserves_multiple_kind_and_payload() {
     let server = accepting().await;
-    let first = Bytes::from([PNG, b"img1"].concat());
-    let second = Bytes::from([PNG, b"img2"].concat());
+    let image = Bytes::from_static(b"GIF89a");
     server
         .client()
-        .send_multiple_images(
-            "room-c",
-            &[first.clone(), second.clone()],
-            &meta(None, Some("999")),
-        )
+        .send_multiple_images("room-a", std::slice::from_ref(&image), &ReplyMeta::new())
         .await
         .expect("accepted");
-    let parts = multipart(&last(&server));
-    assert_eq!(parts.len(), 3);
+    let request = last(&server);
+    assert_known_length(&request);
+    let parts = multipart(&request);
+    assert_eq!(parts.len(), 2);
+    let metadata = parts[0].json();
+    assert_eq!(metadata["type"], "image_multiple");
+    assert_eq!(metadata["images"][0]["sha256Hex"], sha256_hex(&image));
+    assert_eq!(parts[1].header("Content-Type"), Some("image/gif"));
+    assert_eq!(parts[1].body, image.as_ref());
+}
+
+#[tokio::test]
+async fn multiple_images_keep_order_and_thread() {
+    let server = accepting().await;
+    let inputs: [(&[u8], &str); 8] = [
+        (PNG, "image/png"),
+        (b"\xff\xd8\xff\xe0", "image/jpeg"),
+        (b"GIF89a", "image/gif"),
+        (b"RIFF1234WEBP", "image/webp"),
+        (b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+        (b"\xff\xd8\xff\xe1", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"\x89PNG\r\n\x1a\nlast", "image/png"),
+    ];
+    let images = inputs.map(|(data, _)| Bytes::from_static(data));
+    server
+        .client()
+        .send_multiple_images("room-c", &images, &meta(None, Some("999")))
+        .await
+        .expect("accepted");
+    let request = last(&server);
+    assert_known_length(&request);
+    let parts = multipart(&request);
+    assert_eq!(parts.len(), inputs.len() + 1);
     let metadata = parts[0].json();
     assert_eq!(
         (
@@ -334,11 +398,22 @@ async fn multiple_images_keep_order_and_thread() {
         ),
         (Some("image_multiple"), Some("room-c"), Some("999"))
     );
-    assert_eq!(metadata["images"][1]["index"], json!(1));
-    assert_eq!(
-        (parts[1].body.as_slice(), parts[2].body.as_slice()),
-        (first.as_ref(), second.as_ref())
-    );
+    let manifest = metadata["images"].as_array().expect("image manifest");
+    assert_eq!(manifest.len(), inputs.len());
+    for (index, (data, mime)) in inputs.into_iter().enumerate() {
+        let part = &parts[index + 1];
+        assert_eq!(part.body, data);
+        assert_eq!(part.header("Content-Type"), Some(mime));
+        assert_eq!(
+            manifest[index],
+            json!({
+                "index": index,
+                "byteLength": data.len(),
+                "contentType": mime,
+                "sha256Hex": sha256_hex(data),
+            })
+        );
+    }
 }
 
 #[tokio::test]
