@@ -274,8 +274,10 @@ impl Fixture {
         self.admitted.lock().expect("admitted").len()
     }
 
-    fn admissions(&self) -> Vec<(Message, Bytes)> {
-        self.admitted.lock().expect("admitted").clone()
+    fn take_admission(&self) -> (Message, Bytes) {
+        let mut admitted = self.admitted.lock().expect("admitted");
+        assert_eq!(admitted.len(), 1);
+        admitted.pop().expect("one admission")
     }
 
     async fn status(&self, request: Request<Full<Bytes>>) -> StatusCode {
@@ -308,15 +310,10 @@ fn client_request(body: &str, message_id: &str) -> Request<Bytes> {
 
 fn server_request(request: Request<Bytes>) -> Request<Full<Bytes>> {
     let (mut parts, body) = request.into_parts();
-    let authority = parts
-        .uri
-        .authority()
-        .expect("authority")
-        .as_str()
-        .to_owned();
+    let authority = parts.uri.authority().expect("authority").as_str();
     parts.headers.insert(
         header::HOST,
-        HeaderValue::from_str(&authority).expect("host"),
+        HeaderValue::from_str(authority).expect("host"),
     );
     parts.uri = parts
         .uri

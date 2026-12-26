@@ -31,15 +31,26 @@ async fn rooms_and_members_decode_from_their_paths() {
         .get_members_with_profile_refresh(100, 777)
         .await
         .expect("refresh");
-    let targets: Vec<String> = members
-        .protected()
-        .into_iter()
-        .map(|request| request.target)
+    client.get_members(i64::MIN).await.expect("minimum chat ID");
+    client
+        .get_members_with_profile_refresh(i64::MAX, i64::MIN)
+        .await
+        .expect("refresh with signed ID limits");
+    let requests = members.protected();
+    let targets: Vec<_> = requests
+        .iter()
+        .map(|request| request.target.as_str())
         .collect();
     assert_eq!(
         targets,
-        ["/rooms/100/members", "/rooms/100/members?profileUserId=777"]
+        [
+            "/rooms/100/members",
+            "/rooms/100/members?profileUserId=777",
+            "/rooms/-9223372036854775808/members",
+            "/rooms/9223372036854775807/members?profileUserId=-9223372036854775808",
+        ]
     );
+    assert!(requests.iter().all(super::support::Recorded::signed));
 }
 
 #[tokio::test]
@@ -109,6 +120,38 @@ async fn room_events_query_is_sorted_and_omits_unset_filters() {
             "/rooms/42/events?after=3&eventType=member_nickname_updated&limit=10&order=desc&userId=7",
         ]
     );
+}
+
+#[tokio::test]
+async fn event_filters_preserve_numeric_extremes_and_escape_delimiters() {
+    let server = echoing("[]").await;
+    let client = server.client();
+    let mut query = RoomEventsQuery {
+        chat_id: i64::MIN,
+        user_id: Some(i64::MAX),
+        event_type: Some("발신&limit=0+%".to_owned()),
+        limit: NonZeroU32::new(u32::MAX),
+        after: NonZeroU64::new(1),
+        before: NonZeroU64::new(u64::MAX),
+        descending: true,
+    };
+    client.get_room_events(&query).await.expect("all filters");
+    query = RoomEventsQuery {
+        event_type: Some(String::new()),
+        ..RoomEventsQuery::default()
+    };
+    client.get_room_events(&query).await.expect("empty value");
+    let requests = server.protected();
+    assert_eq!(
+        requests[0].target,
+        concat!(
+            "/rooms/-9223372036854775808/events?after=1&before=18446744073709551615",
+            "&eventType=%EB%B0%9C%EC%8B%A0%26limit%3D0%2B%25&limit=4294967295",
+            "&order=desc&userId=9223372036854775807",
+        )
+    );
+    assert_eq!(requests[1].target, "/rooms/0/events?eventType=");
+    assert!(requests.iter().all(super::support::Recorded::signed));
 }
 
 #[tokio::test]

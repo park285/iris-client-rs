@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, header};
 
-use super::{sign_request, sign_with};
+use super::{WebhookSigner, sign_request, sign_with};
 use crate::hmac::{
     IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION,
     IRIS_TIMESTAMP, Signer, sha256_hex,
@@ -104,9 +104,62 @@ fn sign_request_signs_canonical_target_with_fresh_nonce() {
         sha256_hex(body.as_bytes()),
     );
     assert_eq!(
-        header(&signed, &IRIS_SIGNATURE),
-        Signer::new("webhook-secret").sign(&canonical)
+        header(&signed, &IRIS_SIGNATURE).as_bytes(),
+        Signer::new("webhook-secret").sign(canonical.as_bytes())
     );
+}
+
+#[test]
+fn reused_signer_refreshes_the_nonce_and_signs_the_current_body() {
+    let signer = WebhookSigner::new("  webhook-secret  ").expect("signer");
+    assert!(!format!("{signer:?}").contains("webhook-secret"));
+    let mut outgoing = request(
+        "https://iris.example/webhook/iris",
+        Some("iris.example"),
+        Some(" message-123 "),
+        BODY,
+    );
+    signer.sign_request(&mut outgoing).expect("first signature");
+    let first_nonce = outgoing.headers()[&IRIS_NONCE].clone();
+    *outgoing.body_mut() = Bytes::from_static(br#"{"messageId":"message-123","text":"updated"}"#);
+    signer
+        .sign_request(&mut outgoing)
+        .expect("second signature");
+    let nonce = header(&outgoing, &IRIS_NONCE);
+    assert_ne!(nonce, first_nonce);
+    assert_eq!(
+        outgoing.headers().get_all(&IRIS_SIGNATURE).iter().count(),
+        1
+    );
+    assert_eq!(header(&outgoing, &IRIS_MESSAGE_ID), "message-123");
+    let timestamp = header(&outgoing, &IRIS_TIMESTAMP);
+    let hash = sha256_hex(outgoing.body());
+    assert_eq!(header(&outgoing, &IRIS_BODY_SHA256), hash);
+    let canonical =
+        format!("v3\niris.example\nPOST\n/webhook/iris\n{timestamp}\n{nonce}\nmessage-123\n{hash}");
+    assert_eq!(
+        header(&outgoing, &IRIS_SIGNATURE).as_bytes(),
+        Signer::new("webhook-secret").sign(canonical.as_bytes())
+    );
+}
+
+#[test]
+fn reused_signer_rejects_blank_keys_and_leaves_rejected_requests_intact() {
+    assert!(WebhookSigner::new(" \t ").is_err());
+    let signer = WebhookSigner::new("webhook-secret").expect("signer");
+    let mut rejected = request(
+        "https://iris.example/webhook/iris",
+        Some("other.example"),
+        Some(" message-123 "),
+        BODY,
+    );
+    let original = rejected.headers().clone();
+    assert!(signer.sign_request(&mut rejected).is_err());
+    assert_eq!(rejected.headers(), &original);
+    *rejected.method_mut() = Method::GET;
+    let error = signer.sign_request(&mut rejected).expect_err("non-POST");
+    assert!(error.to_string().contains("method must be POST"));
+    assert_eq!(rejected.headers(), &original);
 }
 
 #[test]
@@ -218,6 +271,7 @@ fn sign_replaces_message_id_with_normalized_value() {
         "",
     );
     sign_with(&mut signed, "webhook-secret", "9003", "nonce").expect("sign");
-    let values: Vec<_> = signed.headers().get_all(IRIS_MESSAGE_ID).iter().collect();
-    assert_eq!(values, [HeaderValue::from_static("message-123")]);
+    let mut values = signed.headers().get_all(IRIS_MESSAGE_ID).iter();
+    assert_eq!(values.next().unwrap(), "message-123");
+    assert_eq!(values.next(), None);
 }

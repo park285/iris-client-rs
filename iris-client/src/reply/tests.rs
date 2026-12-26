@@ -1,5 +1,4 @@
-use std::future::{Ready, ready};
-use std::sync::Mutex;
+use std::future::ready;
 use std::time::Duration;
 
 use super::{
@@ -142,11 +141,7 @@ fn reply_status_classification_is_exact() {
         classify_reply_status(&ReplyState::from("failed")),
         ReplyStatusClass::Failed
     );
-    assert_unknown_reply_states();
     assert_eq!(ReplyStatusClass::Unknown.as_str(), "outcome_unknown");
-}
-
-fn assert_unknown_reply_states() {
     for state in [
         "outcome_unknown",
         "",
@@ -197,55 +192,32 @@ fn room_not_joined_requires_failed_state_and_exact_reason() {
 const BASE: &str = "chatbotrs:abc123";
 const CONFLICT: &str = "conflict";
 
-type Outcome = Result<u32, &'static str>;
 type Sent = (String, u32);
-
-struct Sends {
-    outcomes: Mutex<Vec<Outcome>>,
-    seen: Mutex<Vec<Sent>>,
-}
-
-impl Sends {
-    fn new(mut outcomes: Vec<Outcome>) -> Self {
-        outcomes.reverse();
-        Self {
-            outcomes: Mutex::new(outcomes),
-            seen: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn send(&self, client_request_id: String, generation: u32) -> Ready<Outcome> {
-        self.seen
-            .lock()
-            .expect("seen")
-            .push((client_request_id, generation));
-        ready(
-            self.outcomes
-                .lock()
-                .expect("outcomes")
-                .pop()
-                .expect("scripted outcome"),
-        )
-    }
-
-    fn seen(&self) -> Vec<Sent> {
-        std::mem::take(&mut *self.seen.lock().expect("seen"))
-    }
-}
 
 fn is_conflict(error: &&'static str) -> bool {
     *error == CONFLICT
 }
 
-async fn run(sends: &Sends) -> Result<u32, String> {
-    send_with_reissue(
-        BASE,
+async fn run(
+    base: &str,
+    outcomes: &[Result<u32, &'static str>],
+) -> (
+    Result<u32, ReissueFailure<&'static str, ReissueError>>,
+    Vec<Sent>,
+) {
+    let mut seen = Vec::new();
+    let result = send_with_reissue(
+        base,
         reissued_client_request_id,
         is_conflict,
-        |id, generation| sends.send(id, generation),
+        |id, generation| {
+            let outcome = outcomes[seen.len()];
+            seen.push((id, generation));
+            ready(outcome)
+        },
     )
-    .await
-    .map_err(|failure| failure.to_string())
+    .await;
+    (result, seen)
 }
 
 fn ladder(generations: u32) -> Vec<Sent> {
@@ -259,65 +231,45 @@ fn ladder(generations: u32) -> Vec<Sent> {
 
 #[tokio::test]
 async fn conflicts_reissue_until_accepted() {
-    let first = Sends::new(vec![Ok(7)]);
-    let third = Sends::new(vec![Err(CONFLICT), Err(CONFLICT), Ok(9)]);
-    let outcomes = (run(&first).await, run(&third).await);
-    assert_eq!(
-        (outcomes, first.seen(), third.seen()),
-        ((Ok(7), Ok(9)), ladder(1), ladder(3))
-    );
+    let (first, seen) = run(BASE, &[Ok(7)]).await;
+    assert_eq!(first.expect("accepted"), 7);
+    assert_eq!(seen, ladder(1));
+    let (third, seen) = run(BASE, &[Err(CONFLICT), Err(CONFLICT), Ok(9)]).await;
+    assert_eq!(third.expect("accepted on last generation"), 9);
+    assert_eq!(seen, ladder(3));
 }
 
 #[tokio::test]
 async fn generation_zero_trims_base_like_reissued_generations() {
-    let sends = Sends::new(vec![Err(CONFLICT), Ok(1)]);
-    let outcome = send_with_reissue(
-        "  chatbotrs:abc123\t",
-        reissued_client_request_id,
-        is_conflict,
-        |id, generation| sends.send(id, generation),
-    )
-    .await;
-    assert!(matches!(outcome, Ok(1)));
-    assert_eq!(sends.seen(), ladder(2));
+    let (outcome, seen) = run("  chatbotrs:abc123\t", &[Err(CONFLICT), Ok(1)]).await;
+    assert_eq!(outcome.expect("accepted"), 1);
+    assert_eq!(seen, ladder(2));
 }
 
 #[tokio::test]
 async fn the_last_conflict_exhausts_the_ladder() {
-    let sends = Sends::new(vec![Err(CONFLICT); 3]);
-    let outcome = run(&sends).await;
+    let (outcome, seen) = run(BASE, &[Err(CONFLICT); 3]).await;
+    assert_eq!(seen, ladder(REPLY_REISSUE_MAX_GENERATIONS + 1));
     assert_eq!(
-        (outcome, sends.seen().len()),
-        (
-            Err("iris: reply reissue generations exhausted: conflict".to_owned()),
-            usize::try_from(REPLY_REISSUE_MAX_GENERATIONS + 1).expect("small")
-        )
+        outcome.expect_err("exhausted").to_string(),
+        "iris: reply reissue generations exhausted: conflict"
     );
 }
 
 #[tokio::test]
 async fn other_errors_stop_at_their_generation() {
-    let sends = Sends::new(vec![Err(CONFLICT), Err("down")]);
-    let outcome = run(&sends).await;
+    let (outcome, seen) = run(BASE, &[Err(CONFLICT), Err("down")]).await;
+    assert_eq!(seen, ladder(2));
     assert_eq!(
-        (outcome, sends.seen()),
-        (
-            Err("iris: reply send failed at reissue generation 1: down".to_owned()),
-            ladder(2)
-        )
+        outcome.expect_err("rejected").to_string(),
+        "iris: reply send failed at reissue generation 1: down"
     );
 }
 
 #[tokio::test]
 async fn a_base_that_cannot_be_reissued_keeps_the_conflict() {
-    let sends = Sends::new(vec![Err(CONFLICT)]);
-    let outcome = send_with_reissue(
-        "chatbotrs:abc123:r1",
-        reissued_client_request_id,
-        is_conflict,
-        |id, generation| sends.send(id, generation),
-    )
-    .await;
+    let (outcome, seen) = run("chatbotrs:abc123:r1", &[Err(CONFLICT)]).await;
+    assert_eq!(seen, [("chatbotrs:abc123:r1".to_owned(), 0)]);
     let failure = outcome.expect_err("underivable");
     assert_eq!(
         failure.to_string(),
@@ -405,14 +357,7 @@ async fn check_reply_trace(trace: [(u16, &str); 3]) {
     let first_terminal = trace.iter().position(|&answer| answer != FAILED);
     let last = u32::try_from(first_terminal.unwrap_or(2)).expect("three generations");
     assert_eq!(seen, ladder(last + 1), "{trace:?}");
-    assert_terminal(first_terminal.map(|i| trace[i]), last, result);
-}
-
-fn assert_terminal(
-    terminal: Option<(u16, &str)>,
-    last: u32,
-    result: Result<u32, ReissueFailure<Error, ReissueError>>,
-) {
+    let terminal = first_terminal.map(|i| trace[i]);
     match (terminal, result) {
         (Some((202, _)), Ok(generation)) => assert_eq!(generation, last),
         (Some((status, code)), Err(ReissueFailure::Rejected { generation, error })) => {
@@ -451,7 +396,7 @@ async fn every_reissue_trace_stops_at_the_first_terminal_result() {
 
 #[tokio::test]
 async fn failed_second_derivation_retains_both_errors_and_stops() {
-    let sends = Sends::new(vec![Err(CONFLICT), Err(CONFLICT)]);
+    let mut seen = Vec::new();
     let result = send_with_reissue(
         BASE,
         |base, generation| match generation {
@@ -459,10 +404,13 @@ async fn failed_second_derivation_retains_both_errors_and_stops() {
             _ => Err("cannot derive"),
         },
         is_conflict,
-        |id, generation| sends.send(id, generation),
+        |id, generation| {
+            seen.push((id, generation));
+            ready(Err::<(), _>(CONFLICT))
+        },
     )
     .await;
-    assert_eq!(sends.seen(), ladder(2));
+    assert_eq!(seen, ladder(2));
     std::assert_matches!(
         result,
         Err(ReissueFailure::Underivable {

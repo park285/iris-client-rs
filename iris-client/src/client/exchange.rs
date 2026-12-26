@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http::header::{LOCATION, RETRY_AFTER};
 use http::uri::Authority;
 use http::{HeaderMap, Uri};
+use http_body_util::BodyExt;
 use httputil::ReadError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -21,14 +22,13 @@ use crate::error::{
     AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError, redacted_url,
 };
 use crate::json::{self, ValueScanner, is_space};
-use crate::transport::{Body, Incoming, Outgoing, bounded};
+use crate::transport::{Body, Incoming, Outgoing, bounded, content_length};
 
 pub const TYPED_RESPONSE_MAX_BYTES: usize = 16 << 20;
 const RESPONSE_READ_AHEAD_BYTES: usize = 1 << 20;
 const TRAILER_MAX_BYTES: usize = 512;
 const SUCCESS_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_BODY_PARSE_MAX: usize = 64 << 10;
-const ERROR_BODY_MAX: usize = 512;
 const ERROR_CODE_MAX: usize = 128;
 const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 
@@ -78,7 +78,8 @@ pub fn redirect_refusal(base: &BaseEndpoint, incoming: &Incoming) -> Option<Erro
         return None;
     }
     let from = origin(base.scheme(), base.host());
-    let to = location_origin(base.scheme(), location).unwrap_or_else(|| from.clone());
+    let destination = location_origin(base.scheme(), location);
+    let to = destination.as_deref().unwrap_or(&from);
     Some(Error::message(format!(
         "iris: refusing redirect of signed request from {from:?} to {to:?}"
     )))
@@ -135,37 +136,15 @@ impl Inner {
                 self.epoch.forget(&signed.epoch);
             }
             if !mismatch || refreshed {
-                return Err(response_failure(call, failure));
+                return Err(Error::http(failure).context(format!(
+                    "{} {}",
+                    call.op(),
+                    redacted_url(call.path)
+                )));
             }
             refreshed = true;
             signed = self.sign(call, deadline).await?;
         }
-    }
-
-    async fn decode_typed<T: DeserializeOwned>(
-        &self,
-        incoming: Incoming,
-        call: &Call<'_>,
-        deadline: Instant,
-    ) -> Result<T, Error> {
-        let mut body = incoming.body;
-        let first =
-            read_first_value(&mut body, deadline)
-                .await
-                .map_err(|failure| match failure {
-                    ReadError::TooLarge { .. } => decode_failure(
-                        call,
-                        Error::from_kind(too_large(TYPED_RESPONSE_MAX_BYTES)),
-                        false,
-                    ),
-                    ReadError::Body(error) => decode_failure(call, error, true),
-                })?;
-        let (value, trailer) = first.decode(call)?;
-        let drain_deadline = deadline.min(Instant::now() + SUCCESS_DRAIN_TIMEOUT.min(self.timeout));
-        drain(&mut body, trailer, drain_deadline, deadline)
-            .await
-            .map_err(|error| trailer_failure(call, error))?;
-        Ok(value)
     }
 
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -178,8 +157,25 @@ impl Inner {
         call: &Call<'_>,
     ) -> Result<T, Error> {
         let deadline = Instant::now() + self.timeout;
-        let incoming = self.exchange(call, deadline).await?;
-        self.decode_typed(incoming, call, deadline).await
+        let Incoming {
+            mut body, headers, ..
+        } = self.exchange(call, deadline).await?;
+        let first = read_first_value(&mut body, deadline, headers)
+            .await
+            .map_err(|failure| match failure {
+                ReadError::TooLarge { .. } => decode_failure(
+                    call,
+                    Error::from_kind(too_large(TYPED_RESPONSE_MAX_BYTES)),
+                    false,
+                ),
+                ReadError::Body(error) => decode_failure(call, error, true),
+            })?;
+        let (value, trailer) = first.decode(call)?;
+        let drain_deadline = deadline.min(Instant::now() + SUCCESS_DRAIN_TIMEOUT.min(self.timeout));
+        drain(&mut body, trailer, drain_deadline, deadline)
+            .await
+            .map_err(|error| trailer_failure(call, error))?;
+        Ok(value)
     }
 
     pub(super) async fn request_media(
@@ -193,7 +189,7 @@ impl Inner {
             return Err(Error::invalid_input("expected a 200 media response"));
         }
         let context = || format!("decode {} response", redacted_url(call.path));
-        let payload = read_capped(&mut incoming.body, deadline, limit)
+        let payload = read_capped(&mut incoming.body, deadline, limit, &incoming.headers)
             .await
             .map_err(|error| match error {
                 ReadError::TooLarge { .. } => Error::from_kind(too_large(limit)).context(context()),
@@ -204,10 +200,6 @@ impl Inner {
         crate::media::decode_response(&incoming.headers, payload)
             .map_err(|error| error.context(context()))
     }
-}
-
-fn response_failure(call: &Call<'_>, failure: HttpError) -> Error {
-    Error::http(failure).context(format!("{} {}", call.op(), redacted_url(call.path)))
 }
 
 fn decode_failure(call: &Call<'_>, error: Error, interrupted: bool) -> Error {
@@ -261,7 +253,7 @@ impl ResponseBuffer {
     fn push(
         &mut self,
         mut chunk: Bytes,
-        hint: usize,
+        hint: impl FnOnce() -> usize,
     ) -> Result<Option<FirstValue>, ReadError<Error>> {
         let previous = self.partial.len();
         let remaining = TYPED_RESPONSE_MAX_BYTES - previous;
@@ -284,7 +276,7 @@ impl ResponseBuffer {
         }
         if previous == 0 && !chunk.is_empty() {
             self.partial
-                .reserve(hint.min(RESPONSE_READ_AHEAD_BYTES).max(chunk.len()));
+                .reserve(hint().min(RESPONSE_READ_AHEAD_BYTES).max(chunk.len()));
         }
         self.partial.extend_from_slice(&chunk);
         Ok(None)
@@ -294,14 +286,23 @@ impl ResponseBuffer {
 async fn read_first_value(
     body: &mut Body,
     deadline: Instant,
+    headers: HeaderMap,
 ) -> Result<FirstValue, ReadError<Error>> {
-    let hint = usize::try_from(http_body::Body::size_hint(body).lower())
+    let lower = usize::try_from(http_body::Body::size_hint(body).lower())
         .unwrap_or(TYPED_RESPONSE_MAX_BYTES);
+    let mut h3_headers = matches!(body, Body::H3(_)).then_some(headers);
     let mut buffer = ResponseBuffer::default();
     while let Some(chunk) = bounded(deadline, body.next())
         .await
         .map_err(ReadError::Body)?
     {
+        let hint = || {
+            h3_headers
+                .take()
+                .as_ref()
+                .and_then(content_length)
+                .unwrap_or(lower)
+        };
         if let Some(first) = buffer.push(chunk, hint)? {
             return Ok(first);
         }
@@ -312,7 +313,6 @@ async fn read_first_value(
     })
 }
 
-#[derive(Clone, Copy)]
 struct Trailer {
     seen: usize,
     total: usize,
@@ -322,11 +322,7 @@ impl Trailer {
     fn push(&mut self, chunk: &[u8]) -> Result<(), Error> {
         self.seen += chunk.len();
         self.total += chunk.len();
-        self.check(chunk)
-    }
-
-    fn check(self, latest: &[u8]) -> Result<(), Error> {
-        if !latest.iter().all(|byte| is_space(*byte)) {
+        if !chunk.iter().all(|byte| is_space(*byte)) {
             return Err(Error::from_kind(ErrorKind::UnexpectedResponseBytes));
         }
         if self.seen > TRAILER_MAX_BYTES {
@@ -360,18 +356,67 @@ async fn drain(
     }
 }
 
-pub(super) fn append_capped(payload: &mut Vec<u8>, chunk: &[u8], limit: usize) {
-    let room = limit.saturating_add(1).saturating_sub(payload.len());
-    payload.extend_from_slice(&chunk[..chunk.len().min(room)]);
+enum BodyBuffer {
+    Single(Bytes),
+    Joined(Vec<u8>),
+}
+
+impl BodyBuffer {
+    fn push(&mut self, chunk: Bytes, hint: impl FnOnce() -> usize) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self {
+            Self::Single(first) if first.is_empty() => *first = chunk,
+            Self::Single(first) => {
+                let mut joined = Vec::with_capacity(hint().max(first.len() + chunk.len()));
+                joined.extend_from_slice(first);
+                joined.extend_from_slice(&chunk);
+                *self = Self::Joined(joined);
+            }
+            Self::Joined(joined) => joined.extend_from_slice(&chunk),
+        }
+    }
+
+    fn finish(self) -> Bytes {
+        match self {
+            Self::Single(chunk) => chunk,
+            Self::Joined(joined) => Bytes::from(joined),
+        }
+    }
 }
 
 pub(super) async fn read_capped(
     body: &mut Body,
     deadline: Instant,
     limit: usize,
+    headers: &HeaderMap,
 ) -> Result<Bytes, ReadError<Error>> {
-    let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-    tokio::time::timeout_at(deadline, httputil::read_limited(body, limit))
+    let read = async {
+        let too_large = || ReadError::TooLarge {
+            limit: limit as u64,
+        };
+        let lower =
+            usize::try_from(http_body::Body::size_hint(body).lower()).map_err(|_| too_large())?;
+        if lower > limit {
+            return Err(too_large());
+        }
+        let mut payload = BodyBuffer::Single(Bytes::new());
+        let mut remaining = limit;
+        while let Some(frame) = body.frame().await {
+            let Ok(chunk) = frame.map_err(ReadError::Body)?.into_data() else {
+                continue;
+            };
+            remaining = remaining.checked_sub(chunk.len()).ok_or_else(too_large)?;
+            payload.push(chunk, || {
+                content_length(headers)
+                    .filter(|&size| size <= limit)
+                    .unwrap_or(lower)
+            });
+        }
+        Ok(payload.finish())
+    };
+    tokio::time::timeout_at(deadline, read)
         .await
         .unwrap_or_else(|_| {
             Err(ReadError::Body(Error::from_kind(
@@ -397,38 +442,26 @@ pub fn parse_http_error_code(payload: &[u8]) -> Option<String> {
         && code
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-    valid.then(|| code.to_owned())
-}
-
-pub fn truncate_error_body(payload: &[u8]) -> String {
-    let kept = match payload.get(..ERROR_BODY_MAX) {
-        Some(cut) if payload.len() > ERROR_BODY_MAX => whole_characters(cut),
-        _ => payload,
-    };
-    crate::redact::redact_cow(&String::from_utf8_lossy(kept))
-        .trim()
-        .to_owned()
-}
-
-fn whole_characters(cut: &[u8]) -> &[u8] {
-    let last = (cut.len().saturating_sub(3)..cut.len())
-        .rfind(|&index| cut[index] & 0xC0 != 0x80)
-        .unwrap_or(cut.len());
-    match std::str::from_utf8(&cut[last..]) {
-        Err(error) if error.error_len().is_none() => &cut[..last + error.valid_up_to()],
-        _ => cut,
+    if !valid {
+        return None;
+    }
+    if code.len() == document.code.len() {
+        Some(document.code)
+    } else {
+        Some(code.to_owned())
     }
 }
 
-pub enum ErrorBody {
-    Complete(Vec<u8>),
-    Partial(Vec<u8>),
+pub(super) struct ErrorBody {
+    data: BodyBuffer,
+    complete: bool,
 }
 
 impl ErrorBody {
     pub(super) fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Complete(bytes) | Self::Partial(bytes) => bytes,
+        match &self.data {
+            BodyBuffer::Single(bytes) => bytes,
+            BodyBuffer::Joined(bytes) => bytes,
         }
     }
 }
@@ -438,16 +471,21 @@ pub(super) async fn read_error_body_capped(
     deadline: Instant,
     limit: usize,
 ) -> ErrorBody {
-    let mut payload = Vec::new();
-    while payload.len() <= limit {
-        match bounded(deadline, body.next()).await {
-            Ok(Some(chunk)) => append_capped(&mut payload, &chunk, limit),
-            Ok(None) => return ErrorBody::Complete(payload),
-            Err(_) => break,
+    let mut data = BodyBuffer::Single(Bytes::new());
+    let read = async {
+        let mut remaining = limit + 1;
+        while let Some(mut chunk) = body.next().await? {
+            chunk.truncate(remaining);
+            remaining -= chunk.len();
+            data.push(chunk, || 0);
+            if remaining == 0 {
+                return Ok(false);
+            }
         }
-    }
-    payload.truncate(limit + 1);
-    ErrorBody::Partial(payload)
+        Ok(true)
+    };
+    let complete = matches!(bounded(deadline, read).await, Ok(true));
+    ErrorBody { data, complete }
 }
 
 pub async fn read_error_response(
@@ -456,15 +494,13 @@ pub async fn read_error_response(
     deadline: Instant,
 ) -> HttpError {
     let retry_after = retry_after_of(&incoming.headers);
-    let (payload, code) =
-        match read_error_body_capped(&mut incoming.body, deadline, ERROR_BODY_PARSE_MAX).await {
-            ErrorBody::Complete(payload) => {
-                let code = parse_http_error_code(&payload);
-                (payload, code)
-            }
-            ErrorBody::Partial(payload) => (payload, None),
-        };
-    HttpError::new(incoming.status, path, &truncate_error_body(&payload))
+    let body = read_error_body_capped(&mut incoming.body, deadline, ERROR_BODY_PARSE_MAX).await;
+    let code = if body.complete {
+        parse_http_error_code(body.bytes())
+    } else {
+        None
+    };
+    HttpError::from_response(incoming.status, path, body.bytes())
         .with_retry_after(retry_after)
         .with_code(code)
 }

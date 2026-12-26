@@ -4,7 +4,7 @@ use bytes::Bytes;
 use super::request::Call;
 use super::{Client, MIME_IMAGE_PNG, PATH_REPLY, validate_client_request_id};
 use crate::error::Error;
-use crate::hmac::{hex, sha256_hex};
+use crate::hmac::hex_into;
 use crate::mime::MediaContentType;
 use crate::multipart;
 use crate::types::{
@@ -39,13 +39,10 @@ struct CheckedMeta<'a> {
 }
 
 fn check_meta(meta: &ReplyMeta) -> Result<CheckedMeta<'_>, Error> {
-    let client_request_id = match meta.client_request_id.as_deref() {
-        Some(id) => {
-            validate_client_request_id(id)?;
-            Some(id.trim())
-        }
-        None => None,
-    };
+    let client_request_id = meta.client_request_id.as_deref().map(str::trim);
+    if let Some(id) = client_request_id {
+        validate_client_request_id(id)?;
+    }
     let thread_id = meta.thread_id.as_deref().map(thread_id_value).transpose()?;
     Ok(CheckedMeta {
         client_request_id,
@@ -60,12 +57,10 @@ const fn is_mp4_brand(brand: [u8; 4]) -> bool {
     )
 }
 
-fn detect_image_content_type(data: &[u8]) -> Result<MediaContentType, Error> {
+const fn detect_image_content_type(data: &[u8]) -> Option<&'static str> {
     match data {
-        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => {
-            Ok(MediaContentType::from_static(MIME_IMAGE_PNG))
-        }
-        [0xFF, 0xD8, 0xFF, ..] => Ok(MediaContentType::from_static("image/jpeg")),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some(MIME_IMAGE_PNG),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
         [
             b'R',
             b'I',
@@ -80,77 +75,62 @@ fn detect_image_content_type(data: &[u8]) -> Result<MediaContentType, Error> {
             b'B',
             b'P',
             ..,
-        ] => Ok(MediaContentType::from_static("image/webp")),
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => {
-            Ok(MediaContentType::from_static("image/gif"))
-        }
+        ] => Some("image/webp"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
         [_, _, _, _, b'f', b't', b'y', b'p', b0, b1, b2, b3, ..]
             if is_mp4_brand([*b0, *b1, *b2, *b3]) =>
         {
-            Ok(MediaContentType::from_static("video/mp4"))
+            Some("video/mp4")
         }
-        _ => Err(Error::invalid_input("iris: unrecognized image format")),
+        _ => None,
     }
 }
 
-fn ensure_allowed_media_type(content_type: &MediaContentType) -> Result<&'static str, Error> {
-    ALLOWED_MEDIA_TYPES
-        .into_iter()
-        .find(|allowed| *allowed == content_type.as_str())
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "iris: unsupported image content type {:?}",
-                content_type.as_str()
-            ))
-        })
+fn unrecognized_image(index: usize) -> Error {
+    Error::invalid_input("iris: unrecognized image format").context(format!("image {index}"))
 }
 
-fn detect_image_types(
-    images: &[Bytes],
+fn first_image_part<'a>(
+    data: &'a Bytes,
     explicit: Option<&MediaContentType>,
-) -> Result<Vec<&'static str>, Error> {
-    let explicit = explicit.map(ensure_allowed_media_type).transpose()?;
-    let detected = images
-        .iter()
-        .enumerate()
-        .map(|(index, image)| {
-            detect_image_content_type(image)
-                .and_then(|ct| ensure_allowed_media_type(&ct))
-                .map_err(|error| error.context(format!("image {index}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+) -> Result<PartSpec<'a>, Error> {
+    let explicit = explicit.map(MediaContentType::as_str);
     if let Some(expected) = explicit
-        && detected.first().is_some_and(|actual| *actual != expected)
+        && !ALLOWED_MEDIA_TYPES.contains(&expected)
     {
         return Err(Error::invalid_input(format!(
-            "iris: imageContentType {expected:?} does not match detected image format {:?}",
-            detected[0]
+            "iris: unsupported image content type {expected:?}"
         )));
     }
-    Ok(detected)
+    let content_type = detect_image_content_type(data).ok_or_else(|| unrecognized_image(0))?;
+    if let Some(expected) = explicit
+        && content_type != expected
+    {
+        return Err(Error::invalid_input(format!(
+            "iris: imageContentType {expected:?} does not match detected image format {content_type:?}"
+        )));
+    }
+    Ok(PartSpec {
+        index: 0,
+        data,
+        content_type,
+        file_name: None,
+    })
 }
 
-fn boundary() -> Result<String, Error> {
+const BOUNDARY_LEN: usize = 32;
+
+fn boundary(buffer: &mut [u8; BOUNDARY_LEN]) -> Result<&str, Error> {
     let mut random = [0_u8; 16];
     SystemRandom::new()
         .fill(&mut random)
         .map_err(|_| Error::message("iris: secure random source failed"))?;
-    Ok(hex(&random))
+    Ok(hex_into(&random, buffer))
 }
 
-fn image_manifest<'a>(images: &[Bytes], content_types: &[&'a str]) -> Vec<PartSpec<'a>> {
-    images
-        .iter()
-        .zip(content_types)
-        .enumerate()
-        .map(|(index, (image, content_type))| PartSpec {
-            index,
-            sha256_hex: sha256_hex(image),
-            byte_length: image.len(),
-            content_type,
-            file_name: None,
-        })
-        .collect()
+fn encode_metadata(metadata: &MediaMetadata<'_>) -> Result<multipart::Metadata, Error> {
+    multipart::Metadata::encode(BOUNDARY_LEN, metadata)
+        .map_err(|error| Error::caused(format!("post {PATH_REPLY}: encode metadata"), error))
 }
 
 impl Client {
@@ -171,16 +151,16 @@ impl Client {
                 .send_text(kind, room, markdown, mentions, meta)
                 .await
                 .map_err(|error| error.context("send iris reply-richtext")),
-            ReplyPayload::Image { data, content_type } => self
-                .send_images(kind, room, &[data], content_type.as_ref(), meta)
-                .await
-                .map_err(|error| error.context("send iris image")),
+            ReplyPayload::Image { data, content_type } => {
+                self.send_single_image(room, data, content_type.as_ref(), meta)
+                    .await
+            }
             ReplyPayload::MultipleImages { images } => self
                 .send_images(kind, room, images, None, meta)
                 .await
-                .map_err(|error| error.context("send iris multiple images")),
+                .map_err(|error| error.static_context("send iris multiple images")),
             ReplyPayload::File { file } => self
-                .send_reply_file(room, file, meta)
+                .send_reply_file(kind, room, file, meta)
                 .await
                 .map_err(|error| error.context("send iris file")),
         }
@@ -221,12 +201,22 @@ impl Client {
         options: &ImageOptions,
     ) -> Result<ReplyAcceptedResponse, Error> {
         self.inner.check_open()?;
-        self.send_reply(
-            room,
-            ReplyPayload::image(image.into(), options.content_type.clone()),
-            &options.meta,
-        )
-        .await
+        let image = image.into();
+        self.inner.check_open()?;
+        self.send_single_image(room, image, options.content_type.as_ref(), &options.meta)
+            .await
+    }
+
+    async fn send_single_image(
+        &self,
+        room: &str,
+        image: Bytes,
+        explicit: Option<&MediaContentType>,
+        meta: &ReplyMeta,
+    ) -> Result<ReplyAcceptedResponse, Error> {
+        self.send_images(ReplyPayload::IMAGE_KIND, room, &[image], explicit, meta)
+            .await
+            .map_err(|error| error.static_context("send iris image"))
     }
 
     pub async fn send_multiple_images(
@@ -266,7 +256,12 @@ impl Client {
             thread_id: checked.thread_id,
             mentions,
         };
-        let call = Call::json(PATH_REPLY, &request, checked.client_request_id.is_some())?;
+        let call = Call::json_with(
+            PATH_REPLY,
+            checked.client_request_id.is_some(),
+            request.capacity_hint(),
+            |out| request.write_json(out),
+        )?;
         self.inner.request_typed(&call).await
     }
 
@@ -278,56 +273,73 @@ impl Client {
         explicit: Option<&MediaContentType>,
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
-        let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
+        let checked =
+            check_meta(meta).map_err(|error| error.static_context("validate send options"))?;
         multipart::validate_images(images)
-            .map_err(|error| error.context("validate image payload"))?;
-        let content_types = detect_image_types(images, explicit)
-            .map_err(|error| error.context("validate image content type"))?;
-        let metadata = MediaMetadata {
-            client_request_id: checked.client_request_id,
-            kind,
-            room,
-            thread_id: checked.thread_id,
-            images: Some(image_manifest(images, &content_types)),
-            files: None,
+            .map_err(|error| error.static_context("validate image payload"))?;
+        let envelope = {
+            let invalid_type = |error: Error| error.static_context("validate image content type");
+            let first = first_image_part(&images[0], explicit).map_err(invalid_type)?;
+            let mut storage;
+            let parts = if images.len() == 1 {
+                std::slice::from_ref(&first)
+            } else {
+                storage = [first; multipart::MAX_IMAGES_PER_REQUEST];
+                let parts = &mut storage[..images.len()];
+                for (index, data) in images.iter().enumerate().skip(1) {
+                    let content_type = detect_image_content_type(data)
+                        .ok_or_else(|| invalid_type(unrecognized_image(index)))?;
+                    parts[index] = PartSpec {
+                        index,
+                        data,
+                        content_type,
+                        file_name: None,
+                    };
+                }
+                parts
+            };
+            let metadata = encode_metadata(&MediaMetadata {
+                client_request_id: checked.client_request_id,
+                kind,
+                room,
+                thread_id: checked.thread_id,
+                images: Some(parts),
+                files: None,
+            })?;
+            multipart::image_envelope(boundary(&mut [0; BOUNDARY_LEN])?, metadata, parts)
+                .map_err(|error| error.static_context("validate multipart envelope"))?
         };
-        let metadata = serde_json::to_vec(&metadata)
-            .map_err(|error| Error::caused(format!("post {PATH_REPLY}: encode metadata"), error))?;
-        let envelope =
-            multipart::image_envelope(&boundary()?, Bytes::from(metadata), images, &content_types)
-                .map_err(|error| error.context("validate multipart envelope"))?;
-        let call = Call::upload(envelope, checked.client_request_id.is_some());
+        let call = Call::upload(envelope, checked.client_request_id.is_some())?;
         self.inner.request_typed(&call).await
     }
 
     async fn send_reply_file(
         &self,
+        kind: &str,
         room: &str,
         file: &ReplyFile,
         meta: &ReplyMeta,
     ) -> Result<ReplyAcceptedResponse, Error> {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
-        let metadata = MediaMetadata {
-            client_request_id: checked.client_request_id,
-            kind: ReplyPayload::file(file).kind_str(),
-            room,
-            thread_id: checked.thread_id,
-            images: None,
-            files: Some(vec![PartSpec {
-                index: 0,
-                sha256_hex: sha256_hex(file.data()),
-                byte_length: file.data().len(),
-                content_type: file.content_type().as_str(),
-                file_name: Some(file.file_name()),
-            }]),
-        };
-        let metadata = serde_json::to_vec(&metadata)
-            .map_err(|error| Error::caused(format!("post {PATH_REPLY}: encode metadata"), error))?;
-        let envelope =
-            multipart::file_envelope(&boundary()?, &metadata, file).map_err(|error| {
-                error.context(format!("post {PATH_REPLY}: create multipart body factory"))
+        let envelope = {
+            let metadata = encode_metadata(&MediaMetadata {
+                client_request_id: checked.client_request_id,
+                kind,
+                room,
+                thread_id: checked.thread_id,
+                images: None,
+                files: Some([PartSpec {
+                    index: 0,
+                    data: file.data(),
+                    content_type: file.content_type().as_str(),
+                    file_name: Some(file.file_name()),
+                }]),
             })?;
-        let call = Call::upload(envelope, checked.client_request_id.is_some());
+            multipart::file_envelope(boundary(&mut [0; BOUNDARY_LEN])?, metadata, file).map_err(
+                |error| error.context(format!("post {PATH_REPLY}: create multipart body factory")),
+            )?
+        };
+        let call = Call::upload(envelope, checked.client_request_id.is_some())?;
         self.inner.request_typed(&call).await
     }
 }

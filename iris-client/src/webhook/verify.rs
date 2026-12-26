@@ -11,22 +11,19 @@ use http::{HeaderMap, HeaderName, HeaderValue, Uri, header};
 
 use crate::hmac::{
     IRIS_BODY_SHA256, IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION,
-    IRIS_TIMESTAMP, SIGNATURE_VERSION_V3, Signer, WebhookTranscript, normalize_message_id,
-    same_authority, sha256_hex,
+    IRIS_TIMESTAMP, ParsedAuthority, SIGNATURE_VERSION_V3, Signer, WebhookTranscript, header_text,
+    normalize_message_id, parse_authority, sha256_hex_into,
 };
 use crate::request_target::canonical_target;
 
 const NANOS_PER_MILLI: i128 = 1_000_000;
+const MAX_SCAN_HEADERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SignatureVersion {
-    Accepted,
-    Unknown,
-    Malformed,
-}
-
-pub(super) fn header_text(value: &HeaderValue) -> Option<&str> {
-    std::str::from_utf8(value.as_bytes()).ok()
+pub(super) enum HeaderError {
+    UnknownVersion,
+    MalformedVersion,
+    Invalid,
 }
 
 fn single_value<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a HeaderValue> {
@@ -37,22 +34,20 @@ fn single_value<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a Hea
     }
 }
 
-fn signature_version(headers: &HeaderMap) -> SignatureVersion {
-    let Some(value) = single_value(headers, &IRIS_SIGNATURE_VERSION) else {
-        return SignatureVersion::Malformed;
-    };
+fn signature_version(value: Option<&HeaderValue>) -> Result<(), HeaderError> {
+    let value = value.ok_or(HeaderError::MalformedVersion)?;
     let bytes = value.as_bytes();
+    if bytes.eq_ignore_ascii_case(SIGNATURE_VERSION_V3.as_bytes()) {
+        return Ok(());
+    }
     let padded = match header_text(value) {
         Some(text) => text.trim() != text,
         None => bytes.trim_ascii() != bytes,
     };
     if bytes.is_empty() || padded {
-        return SignatureVersion::Malformed;
-    }
-    if bytes.eq_ignore_ascii_case(SIGNATURE_VERSION_V3.as_bytes()) {
-        SignatureVersion::Accepted
+        Err(HeaderError::MalformedVersion)
     } else {
-        SignatureVersion::Unknown
+        Err(HeaderError::UnknownVersion)
     }
 }
 
@@ -68,14 +63,86 @@ fn has_signature_headers(headers: &HeaderMap) -> bool {
     .any(|name| headers.get_all(name).iter().any(|value| !value.is_empty()))
 }
 
-fn unique_value<'a>(headers: &'a HeaderMap, name: &HeaderName) -> &'a str {
-    single_value(headers, name)
-        .and_then(header_text)
-        .map_or("", str::trim)
+fn check_version_by_name(headers: &HeaderMap) -> Result<(), HeaderError> {
+    signature_version(single_value(headers, &IRIS_SIGNATURE_VERSION)).map_err(|error| {
+        if has_signature_headers(headers) {
+            error
+        } else {
+            HeaderError::Invalid
+        }
+    })
 }
 
-fn message_id_header(headers: &HeaderMap) -> Option<&str> {
-    single_value(headers, &IRIS_MESSAGE_ID)
+#[derive(Default)]
+struct SignatureHeaders<'a> {
+    timestamp: Option<&'a HeaderValue>,
+    signature: Option<&'a HeaderValue>,
+    nonce: Option<&'a HeaderValue>,
+    body_sha256: Option<&'a HeaderValue>,
+    message_id: Option<&'a HeaderValue>,
+}
+
+impl<'a> SignatureHeaders<'a> {
+    fn read(headers: &'a HeaderMap) -> Result<Self, HeaderError> {
+        if headers.len() > MAX_SCAN_HEADERS {
+            return Self::by_name(headers);
+        }
+        let mut fields = Self::default();
+        let mut version = None;
+        for (name, value) in headers {
+            let slot = match name.as_str() {
+                s if s == IRIS_SIGNATURE_VERSION.as_str() => &mut version,
+                s if s == IRIS_TIMESTAMP.as_str() => &mut fields.timestamp,
+                s if s == IRIS_SIGNATURE.as_str() => &mut fields.signature,
+                s if s == IRIS_NONCE.as_str() => &mut fields.nonce,
+                s if s == IRIS_BODY_SHA256.as_str() => &mut fields.body_sha256,
+                s if s == IRIS_MESSAGE_ID.as_str() => &mut fields.message_id,
+                _ => continue,
+            };
+            if slot.replace(value).is_some() {
+                check_version_by_name(headers)?;
+                return Err(HeaderError::Invalid);
+            }
+        }
+        if version.is_none_or(HeaderValue::is_empty)
+            && [
+                fields.timestamp,
+                fields.signature,
+                fields.nonce,
+                fields.body_sha256,
+            ]
+            .into_iter()
+            .flatten()
+            .all(HeaderValue::is_empty)
+        {
+            return Err(HeaderError::Invalid);
+        }
+        signature_version(version)?;
+        Ok(fields)
+    }
+
+    fn by_name(headers: &'a HeaderMap) -> Result<Self, HeaderError> {
+        check_version_by_name(headers)?;
+        Ok(Self {
+            timestamp: single_value(headers, &IRIS_TIMESTAMP),
+            signature: single_value(headers, &IRIS_SIGNATURE),
+            nonce: single_value(headers, &IRIS_NONCE),
+            body_sha256: single_value(headers, &IRIS_BODY_SHA256),
+            message_id: single_value(headers, &IRIS_MESSAGE_ID),
+        })
+    }
+}
+
+fn signed_text(value: Option<&HeaderValue>) -> Result<&str, HeaderError> {
+    value
+        .and_then(header_text)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or(HeaderError::Invalid)
+}
+
+fn message_id_header(value: Option<&HeaderValue>) -> Option<&str> {
+    value
         .and_then(header_text)
         .and_then(normalize_message_id)
         .filter(|id| !id.is_empty())
@@ -100,7 +167,7 @@ fn timestamp_within_replay_window(timestamp: &str, window: Duration, now: System
     signed >= now.saturating_sub(window) && signed <= now.saturating_add(window)
 }
 
-fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
+fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<ParsedAuthority<'a>> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = hosts.next();
     if hosts.next().is_some() {
@@ -110,62 +177,46 @@ fn request_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str
         Some(value) => Some(header_text(value)?),
         None => None,
     };
-    let Some(authority) = uri.authority().map(Authority::as_str) else {
-        return host;
+    let Some(raw) = uri.authority().map(Authority::as_str) else {
+        return parse_authority(host?).ok();
     };
-    match host {
-        Some(host) if !host.is_empty() && !same_authority(authority, host) => None,
-        _ => Some(authority),
+    let authority = parse_authority(raw).ok()?;
+    if let Some(host) = host
+        && !host.is_empty()
+        && host != raw
+        && parse_authority(host).ok()? != authority
+    {
+        return None;
     }
+    Some(authority)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HeaderError {
-    UnknownVersion,
-    MalformedVersion,
-    Invalid,
-}
-
-fn check_version(headers: &HeaderMap) -> Result<(), HeaderError> {
-    if !has_signature_headers(headers) {
-        return Err(HeaderError::Invalid);
-    }
-    match signature_version(headers) {
-        SignatureVersion::Unknown => Err(HeaderError::UnknownVersion),
-        SignatureVersion::Malformed => Err(HeaderError::MalformedVersion),
-        SignatureVersion::Accepted => Ok(()),
-    }
-}
-
-pub(super) struct VerifiedHeaders<'a> {
+pub(super) struct VerifiedHeaders<'a, 'k> {
     pub(super) message_id: &'a str,
-    method: &'a str,
-    timestamp: &'a str,
-    nonce: &'a str,
+    pub(super) nonce_key: Cow<'k, str>,
     body_sha256: &'a str,
-    target: Cow<'a, str>,
 }
 
-impl<'a> VerifiedHeaders<'a> {
+impl<'a, 'k> VerifiedHeaders<'a, 'k> {
     pub(super) fn verify(
         parts: &'a Parts,
         signer: &Signer,
         replay_window: Duration,
+        nonce_storage: &'k mut [u8],
     ) -> Result<Self, HeaderError> {
         let headers = &parts.headers;
-        check_version(headers)?;
-        let timestamp = unique_value(headers, &IRIS_TIMESTAMP);
-        let nonce = unique_value(headers, &IRIS_NONCE);
-        let signature = unique_value(headers, &IRIS_SIGNATURE);
-        let body_sha256 = unique_value(headers, &IRIS_BODY_SHA256);
-        if [timestamp, nonce, signature, body_sha256]
-            .into_iter()
-            .any(str::is_empty)
-            || !timestamp_within_replay_window(timestamp, replay_window, SystemTime::now())
-        {
+        let fields = SignatureHeaders::read(headers)?;
+        let timestamp = signed_text(fields.timestamp)?;
+        let signature = signed_text(fields.signature)?;
+        if signature.len() != 64 {
             return Err(HeaderError::Invalid);
         }
-        let message_id = message_id_header(headers).ok_or(HeaderError::Invalid)?;
+        let nonce = signed_text(fields.nonce)?;
+        let body_sha256 = signed_text(fields.body_sha256)?;
+        if !timestamp_within_replay_window(timestamp, replay_window, SystemTime::now()) {
+            return Err(HeaderError::Invalid);
+        }
+        let message_id = message_id_header(fields.message_id).ok_or(HeaderError::Invalid)?;
         let authority = request_authority(&parts.uri, headers).ok_or(HeaderError::Invalid)?;
         let target = canonical_target(
             parts
@@ -174,45 +225,27 @@ impl<'a> VerifiedHeaders<'a> {
                 .map_or("/", |value| value.as_str()),
         )
         .map_err(|_| HeaderError::Invalid)?;
-        let method = parts.method.as_str();
-        let expected = WebhookTranscript {
+        let nonce_key = WebhookTranscript {
             authority,
-            method,
+            method: parts.method.as_str(),
             target: &target,
             timestamp,
             nonce,
             message_id,
             body_sha256,
         }
-        .sign(signer)
-        .map_err(|_| HeaderError::Invalid)?;
-        verify_slices_are_equal(signature.as_bytes(), expected.as_bytes())
-            .map_err(|_| HeaderError::Invalid)?;
+        .verified_nonce_key(signer, signature, nonce_storage)
+        .ok_or(HeaderError::Invalid)?;
         Ok(Self {
             message_id,
-            method,
-            timestamp,
-            nonce,
+            nonce_key,
             body_sha256,
-            target,
         })
     }
 
     pub(super) fn matches_body(&self, body: &[u8]) -> bool {
-        verify_slices_are_equal(self.body_sha256.as_bytes(), sha256_hex(body).as_bytes()).is_ok()
-    }
-
-    pub(super) fn nonce_key(&self) -> String {
-        let parts = [self.target.as_ref(), self.timestamp, self.nonce];
-        let mut key = String::with_capacity(
-            self.method.len() + parts.iter().map(|part| part.len() + 1).sum::<usize>(),
-        );
-        key.push_str(self.method);
-        key.make_ascii_uppercase();
-        for part in parts {
-            key.push('\n');
-            key.push_str(part);
-        }
-        key
+        let mut buffer = [0; 64];
+        let digest = sha256_hex_into(body, &mut buffer);
+        verify_slices_are_equal(self.body_sha256.as_bytes(), digest.as_bytes()).is_ok()
     }
 }

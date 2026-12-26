@@ -93,7 +93,10 @@ static RESPONSE_CASES: &[ResponseCase] = &[
     ),
     (|r, _| r.media_count = 0, "mediaCount must be between"),
     (|r, _| r.media_count = 11, "mediaCount must be between"),
-    (|_, q| *q = q.clone().media_index(1), "outside mediaCount"),
+    (
+        |_, q| *q = std::mem::take(q).media_index(1),
+        "outside mediaCount",
+    ),
     (|r, _| r.mime_type = String::new(), "mimeType is invalid"),
     (
         |r, _| r.mime_type = format!("{}/b", "a".repeat(127)),
@@ -115,14 +118,14 @@ static RESPONSE_CASES: &[ResponseCase] = &[
         "chunk length must be between",
     ),
     (
-        |_, q| *q = q.clone().length(1),
+        |_, q| *q = std::mem::take(q).length(1),
         "chunk length must be between",
     ),
     (|r, _| r.total_length = 1, "beyond totalLength"),
     (|r, _| r.total_length = 3, "eof does not match"),
     (
         |r, q| {
-            *q = q.clone().length(2);
+            *q = std::mem::take(q).length(2);
             r.chunk = Bytes::from_static(&[0]);
             r.total_length = 4;
             r.eof = false;
@@ -229,7 +232,16 @@ fn media_response_requires_exactly_one_strict_metadata_header_and_raw_bytes() {
         );
     }
     headers.insert("x-iris-media", HeaderValue::from_str(&valid).unwrap());
-    check_declared_length(&mut headers, &body);
+    assert_eq!(decode_response(&headers, body.clone()).unwrap(), response());
+    for invalid in ["", "1", "3", "+2", "2, 2", "18446744073709551616"] {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static(invalid));
+        assert!(
+            decode_response(&headers, body.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2"));
+    assert_eq!(decode_response(&headers, body.clone()).unwrap(), response());
     for (key, value) in [
         ("x-iris-media", valid.as_str()),
         (CONTENT_TYPE.as_str(), "application/octet-stream"),
@@ -240,16 +252,6 @@ fn media_response_requires_exactly_one_strict_metadata_header_and_raw_bytes() {
         repeated.append(key, HeaderValue::from_str(value).unwrap());
         assert!(decode_response(&repeated, body.clone()).is_err());
     }
-}
-
-fn check_declared_length(headers: &mut HeaderMap, body: &Bytes) {
-    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
-    for invalid in ["", "1", "3", "+2", "2, 2", "18446744073709551616"] {
-        headers.insert(CONTENT_LENGTH, HeaderValue::from_static(invalid));
-        assert!(decode_response(headers, body.clone()).is_err(), "{invalid}");
-    }
-    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2"));
-    assert_eq!(decode_response(headers, body.clone()).unwrap(), response());
 }
 
 #[test]

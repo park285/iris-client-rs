@@ -1,28 +1,12 @@
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    EventPayload, ParseFailure, WebhookMention, WebhookRequest, build_message_json, decode_message,
+    EventPayload, ParseFailure, WebhookMention, WebhookRequest, build_message, decode_message,
     parse_request,
 };
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PayloadVector {
-    name: String,
-    payload_json: String,
-}
-
-fn payload_vectors() -> Vec<PayloadVector> {
-    let vectors: Vec<PayloadVector> = serde_json::from_str(include_str!(
-        "../../../testdata/webhook_payload_vectors.json"
-    ))
-    .expect("payload vectors parse");
-    assert!(!vectors.is_empty());
-    vectors
-}
+use crate::webhook::tests::payload_vectors;
 
 fn request(message_id: &str, text: &str) -> WebhookRequest {
     WebhookRequest {
@@ -192,11 +176,11 @@ fn request_json_accepts_legacy_and_unknown_members() {
     );
 }
 
-fn key_set(object: &Map<String, Value>) -> BTreeSet<String> {
-    object.keys().cloned().collect()
+fn key_set(object: &Map<String, Value>) -> BTreeSet<&str> {
+    object.keys().map(String::as_str).collect()
 }
 
-fn mention_keys(value: &Value) -> Vec<BTreeSet<String>> {
+fn mention_keys(value: &Value) -> Vec<BTreeSet<&str>> {
     value
         .get("mentions")
         .and_then(Value::as_array)
@@ -252,6 +236,68 @@ fn decode_message_rejects_bodies_outside_iris_contract() {
 }
 
 #[test]
+fn decode_preserves_message_text_and_normalizes_padded_ids_and_mentions() {
+    for padding in ["\u{3000}".to_owned(), " ".repeat(1024)] {
+        let body = json!({
+            "messageId": format!("{padding}msg:1/{padding}"),
+            "text": "  안녕  ",
+            "room": " 방 ",
+            "userId": " user ",
+            "sender": "\u{2003}\t",
+            "threadId": "\t1234 ",
+            "mentions": [
+                {"userId":" 1\t", "nickname":"\u{3000}홍 길동 ", "at":[null, 3, null, -1]},
+                {"userId":" 2 ", "nickname":null, "at":null},
+            ],
+            "eventPayload": null,
+        });
+        let message = decode_message(body.to_string().as_bytes()).expect("valid webhook");
+        assert_eq!(message.msg, "  안녕  ");
+        assert_eq!(message.room, " 방 ");
+        assert_eq!(message.sender, None);
+        assert_eq!(message.json.user_id, " user ");
+        assert_eq!(message.json.message_id, "msg:1/");
+        assert_eq!(message.json.thread_id.as_deref(), Some("1234"));
+        assert_eq!(
+            message.json.event_payload.as_ref().map(EventPayload::get),
+            Some("null")
+        );
+        assert_eq!(
+            message.json.mentions,
+            [
+                WebhookMention {
+                    user_id: "1".to_owned(),
+                    nickname: "홍 길동".to_owned(),
+                    at: vec![0, 3, 0, -1],
+                    ..WebhookMention::default()
+                },
+                WebhookMention {
+                    user_id: "2".to_owned(),
+                    ..WebhookMention::default()
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn malformed_mention_elements_are_not_silently_dropped() {
+    for mentions in [
+        r#"[{"userId":"u"},null]"#,
+        r#"[{"userId":"u"},{"userId":"  "}]"#,
+        r#"[{"userId":"u","at":[1,null,2.5]}]"#,
+        r#"[{"userId":"u","at":[1,"2"]}]"#,
+        r#"[{"userId":"u","at":[9223372036854775808]}]"#,
+        r#"[{"userId":"u","at":[0],"a\u0074":[]}]"#,
+    ] {
+        let body = format!(
+            r#"{{"messageId":"m","room":"r","text":"hi","userId":"u","mentions":{mentions}}}"#
+        );
+        assert!(decode_message(body.as_bytes()).is_err(), "{mentions}");
+    }
+}
+
+#[test]
 fn validation_counts_characters_before_trimming() {
     let spaces = " ".repeat(1024);
     let base = request("m", "hi");
@@ -275,7 +321,7 @@ fn validation_counts_characters_before_trimming() {
         },
     ];
     for value in rejected {
-        assert!(!value.is_valid());
+        assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
     }
 }
 
@@ -301,15 +347,47 @@ fn validation_accepts_padded_values_and_multibyte_attachments() {
         },
     ];
     for value in accepted {
-        assert!(value.is_valid());
+        assert_eq!(value.validate().expect("valid request"), "m");
     }
-    assert!(
-        !WebhookRequest {
+    assert!(matches!(
+        WebhookRequest {
             text: String::new(),
             ..base
         }
-        .is_valid()
-    );
+        .validate(),
+        Err(ParseFailure::Invalid)
+    ));
+}
+
+#[test]
+fn invalid_fields_take_priority_over_a_blank_message_id() {
+    for body in [
+        br#"{"messageId":" ","text":"hi","room":" ","userId":"u"}"#.as_slice(),
+        br#"{"messageId":" ","text":"hi","room":"r","userId":"u","mentions":[null]}"#,
+        br#"{"messageId":"bad id","text":"hi","room":"r","userId":"u"}"#,
+    ] {
+        assert!(matches!(parse_request(body), Err(ParseFailure::Invalid)));
+    }
+    assert!(matches!(
+        parse_request(br#"{"messageId":"bad id","text":1}"#),
+        Err(ParseFailure::Decode(_))
+    ));
+    assert!(matches!(
+        parse_request(br#"{"messageId":" ","text":"hi","room":"r","userId":"u"}"#),
+        Err(ParseFailure::InvalidMessageId)
+    ));
+}
+
+#[test]
+fn four_byte_characters_count_once_before_trimming() {
+    let mut value = request("msg", &"\u{10ffff}".repeat(16_000));
+    value.origin = "\u{10ffff}".repeat(64);
+    assert_eq!(value.validate().expect("at both limits"), "msg");
+    value.origin.push(' ');
+    assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
+    value.origin.clear();
+    value.text.push(' ');
+    assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
 }
 
 #[test]
@@ -328,7 +406,7 @@ fn message_json_trims_identity_fields_without_thread_fallback() {
         event_payload: Some(EventPayload::from_json(r#"{"a":1}"#).expect("payload")),
         ..request("m", "!누구 @카푸치노")
     };
-    let json = build_message_json(value);
+    let json = build_message(value).json;
     assert_eq!(json.thread_id, None);
     assert_eq!(json.source_log_id, None);
     assert_eq!(json.mentions[0].user_id, "8691114094424718810");
@@ -347,7 +425,7 @@ fn message_json_trims_unicode_space_and_keeps_inner_text() {
         thread_id: " \n ".to_owned(),
         ..request("m", "hi")
     };
-    let json = build_message_json(value);
+    let json = build_message(value).json;
     assert_eq!(
         (json.route.as_str(), json.origin.as_str(), json.thread_id),
         ("default", "WRITE", None)

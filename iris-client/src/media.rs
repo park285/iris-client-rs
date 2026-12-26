@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::error::Error;
 use crate::mime;
+use crate::transport::content_length;
 use crate::types::{MediaChunkRequest, MediaChunkResponse};
 
 pub const PATH_MEDIA_CHUNK: &str = "/media/chunk";
@@ -144,20 +145,6 @@ struct ChunkMetadata {
     media_count: i64,
 }
 
-fn check_content_length(headers: &HeaderMap, actual: usize) -> Result<(), Error> {
-    let mut values = headers.get_all(CONTENT_LENGTH).iter();
-    let Some(length) = values.next() else {
-        return Ok(());
-    };
-    if values.next().is_some()
-        || !length.as_bytes().iter().all(u8::is_ascii_digit)
-        || length.to_str().ok().and_then(|s| s.parse::<usize>().ok()) != Some(actual)
-    {
-        return Err(Error::invalid_input("invalid media Content-Length"));
-    }
-    Ok(())
-}
-
 pub fn decode_response(headers: &HeaderMap, chunk: Bytes) -> Result<MediaChunkResponse, Error> {
     let mut types = headers.get_all(CONTENT_TYPE).iter();
     let mut metadata = headers.get_all("x-iris-media").iter();
@@ -175,7 +162,13 @@ pub fn decode_response(headers: &HeaderMap, chunk: Bytes) -> Result<MediaChunkRe
     {
         return Err(Error::invalid_input("invalid media response headers"));
     }
-    check_content_length(headers, chunk.len())?;
+    let valid_length = match content_length(headers) {
+        Some(length) => length == chunk.len(),
+        None => !headers.contains_key(CONTENT_LENGTH),
+    };
+    if !valid_length {
+        return Err(Error::invalid_input("invalid media Content-Length"));
+    }
     let meta: ChunkMetadata = crate::json::decode(value.as_bytes())?;
     Ok(MediaChunkResponse {
         chunk,

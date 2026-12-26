@@ -108,7 +108,7 @@ impl Recorded {
         );
         random_ok
             && body_sha256 == sha256_hex(&self.body)
-            && Signer::new(TOKEN).sign(&canonical) == signature
+            && Signer::new(TOKEN).sign(canonical.as_bytes()) == signature.as_bytes()
     }
 
     pub fn signed(&self) -> bool {
@@ -250,21 +250,22 @@ impl Reply {
 }
 
 #[derive(Debug)]
-pub struct Part {
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+pub struct Part<'a> {
+    headers: &'a str,
+    pub body: &'a [u8],
 }
 
-impl Part {
+impl Part<'_> {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
-            .iter()
+            .split("\r\n")
+            .filter_map(|line| line.split_once(": "))
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+            .map(|(_, value)| value)
     }
 
     pub fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).expect("part is JSON")
+        serde_json::from_slice(self.body).expect("part is JSON")
     }
 }
 
@@ -274,21 +275,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn part(raw: &[u8]) -> Part {
-    let split = find(raw, b"\r\n\r\n").expect("part header end");
-    let head = std::str::from_utf8(&raw[..split]).expect("part headers are UTF-8");
-    let headers = head
-        .split("\r\n")
-        .filter_map(|line| line.split_once(": "))
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
-    Part {
-        headers,
-        body: raw[split + 4..].to_vec(),
-    }
-}
-
-pub fn multipart(request: &Recorded) -> Vec<Part> {
+pub fn multipart(request: &Recorded) -> Vec<Part<'_>> {
     let content_type = request.header(&header::CONTENT_TYPE).expect("content type");
     let (_, boundary) = content_type.split_once("boundary=").expect("boundary");
     let opening = format!("--{boundary}\r\n");
@@ -300,7 +287,12 @@ pub fn multipart(request: &Recorded) -> Vec<Part> {
     let mut parts = Vec::new();
     loop {
         let end = find(rest, separator.as_bytes()).expect("part separator");
-        parts.push(part(&rest[..end]));
+        let raw = &rest[..end];
+        let split = find(raw, b"\r\n\r\n").expect("part header end");
+        parts.push(Part {
+            headers: std::str::from_utf8(&raw[..split]).expect("part headers are UTF-8"),
+            body: &raw[split + 4..],
+        });
         rest = &rest[end + separator.len()..];
         if rest == b"--\r\n" {
             return parts;
@@ -308,9 +300,6 @@ pub fn multipart(request: &Recorded) -> Vec<Part> {
         rest = rest.strip_prefix(b"\r\n").expect("part break");
     }
 }
-
-pub type Answer = fn() -> Reply;
-pub type TurnAnswer = fn(&Turn) -> Reply;
 
 #[derive(Clone, Debug)]
 pub struct Turn {

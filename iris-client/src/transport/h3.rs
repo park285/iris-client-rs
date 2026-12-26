@@ -1,68 +1,41 @@
+use std::num::NonZeroU16;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Context;
 use std::time::Duration;
 
-use http_body::{Body as _, SizeHint};
-use iris_h3::{Client, ClientOptions, Kind, QuicSettings, RecvBody, TrustAnchors};
+use iris_h3::{Client, ClientOptions, Kind, QuicSettings};
 use tokio::time::Instant;
 
-use super::{Body, DialGuard, FramePoll, Incoming, Outgoing, transport_failure};
+use super::{Body, DialGuard, Incoming, Outgoing, transport_failure};
 use crate::endpoint::{BaseEndpoint, join_host_port};
 use crate::error::{Error, ErrorKind};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PORT: u16 = 443;
 
-pub struct H3Settings<'a> {
-    pub ca_file: Option<&'a Path>,
-    pub server_name: Option<&'a str>,
-    pub guard: Option<Arc<dyn DialGuard>>,
-}
-
 pub struct H3Transport {
     client: Client,
     authority: String,
 }
 
-pub struct Stream(RecvBody);
-
-impl Stream {
-    pub(crate) fn poll_frame(&mut self, context: &mut Context<'_>) -> FramePoll {
-        Pin::new(&mut self.0)
-            .poll_frame(context)
-            .map_err(transport_failure)
-    }
-
-    pub(crate) fn size_hint(&self) -> SizeHint {
-        http_body::Body::size_hint(&self.0)
-    }
-}
-
-fn load_trust_anchors(ca_file: Option<&Path>) -> Result<TrustAnchors, Error> {
-    let ca_file = ca_file.ok_or_else(|| Error::from_kind(ErrorKind::MissingH3CaCertFile))?;
-    iris_h3::load_trust_anchors(ca_file).map_err(|error| Error::caused("iris", error))
-}
-
-const fn port_of(base: &BaseEndpoint) -> u16 {
-    match base.port() {
-        Some(port) => port.get(),
-        None => DEFAULT_PORT,
-    }
-}
-
 impl H3Transport {
-    pub(crate) fn new(settings: H3Settings<'_>, base: &BaseEndpoint) -> Result<Self, Error> {
-        let anchors = load_trust_anchors(settings.ca_file)?;
+    pub(crate) fn new(
+        base: &BaseEndpoint,
+        ca_file: Option<&Path>,
+        server_name: Option<String>,
+        guard: Option<Arc<dyn DialGuard>>,
+    ) -> Result<Self, Error> {
+        let ca_file = ca_file.ok_or_else(|| Error::from_kind(ErrorKind::MissingH3CaCertFile))?;
+        let anchors =
+            iris_h3::load_trust_anchors(ca_file).map_err(|error| Error::caused("iris", error))?;
         let config =
             iris_h3::client_config(&anchors, QuicSettings::STACK).map_err(transport_failure)?;
-        let port = port_of(base);
+        let port = base.port().map_or(DEFAULT_PORT, NonZeroU16::get);
         let options = ClientOptions {
             host: base.hostname().to_owned(),
             port,
-            server_name: settings.server_name.map(str::to_owned),
-            guard: settings.guard,
+            server_name,
+            guard,
             handshake_timeout: Some(HANDSHAKE_TIMEOUT),
         };
         Ok(Self {
@@ -103,7 +76,7 @@ impl H3Transport {
         Ok(Incoming {
             status: response.head.status.as_u16(),
             headers: response.head.headers,
-            body: Body::H3(Box::new(Stream(response.body))),
+            body: Body::H3(Box::new(response.body)),
         })
     }
 

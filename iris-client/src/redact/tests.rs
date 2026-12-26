@@ -101,6 +101,11 @@ fn redacted_url_strips_userinfo_query_and_fragment() {
         redacted_url("https://user:secret@iris.test:8443/reply?token=1#frag"),
         "https://iris.test:8443/reply"
     );
+    assert_eq!(
+        redacted_url("https://user@pass@iris.test/a@b#hidden?token=1"),
+        "https://iris.test/a@b"
+    );
+    assert_eq!(redacted_url(" /rooms/a@b?token=1 "), "/rooms/a@b");
     assert_eq!(redacted_url("  ?token=1  "), "request");
     assert_eq!(redacted_url("   "), "");
 }

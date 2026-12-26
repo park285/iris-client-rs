@@ -3,13 +3,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http::{HeaderMap, HeaderValue};
 
 use super::{
-    SignatureVersion, has_signature_headers, message_id_header, request_authority,
-    signature_version, timestamp_within_replay_window, unique_value,
+    HeaderError, has_signature_headers, message_id_header, request_authority, signature_version,
+    signed_text, single_value, timestamp_within_replay_window,
 };
-use crate::hmac::{IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION};
-
-type VersionCase<'a> = (&'a [u8], SignatureVersion);
-type MessageIdCase<'a> = (&'a [u8], Option<&'a str>);
+use crate::hmac::{
+    IRIS_MESSAGE_ID, IRIS_NONCE, IRIS_SIGNATURE, IRIS_SIGNATURE_VERSION, parse_authority,
+};
 
 fn headers(name: &http::HeaderName, values: &[&[u8]]) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -21,43 +20,39 @@ fn headers(name: &http::HeaderName, values: &[&[u8]]) -> HeaderMap {
 
 #[test]
 fn signature_version_classifies_fixed_versions() {
-    let cases: [VersionCase<'_>; 8] = [
-        (b"v3", SignatureVersion::Accepted),
-        (b"V3", SignatureVersion::Accepted),
-        (b"v2", SignatureVersion::Unknown),
-        (b"", SignatureVersion::Malformed),
-        (b" v3", SignatureVersion::Malformed),
-        (b"v3\t", SignatureVersion::Malformed),
-        (b"v3,v3", SignatureVersion::Unknown),
-        (b"v99", SignatureVersion::Unknown),
+    let classify =
+        |headers: &HeaderMap| signature_version(single_value(headers, &IRIS_SIGNATURE_VERSION));
+    let malformed = Err(HeaderError::MalformedVersion);
+    let unknown = Err(HeaderError::UnknownVersion);
+    let cases = [
+        (b"v3".as_slice(), Ok(())),
+        (b"V3", Ok(())),
+        (b"v2", unknown),
+        (b"", malformed),
+        (b" v3", malformed),
+        (b"v3\t", malformed),
+        (b"v3,v3", unknown),
+        (b"v99", unknown),
+        (b"v3\xff", unknown),
     ];
     for (value, expected) in cases {
         assert_eq!(
-            signature_version(&headers(&IRIS_SIGNATURE_VERSION, &[value])),
+            classify(&headers(&IRIS_SIGNATURE_VERSION, &[value])),
             expected,
             "{value:?}"
         );
         let doubled = headers(&IRIS_SIGNATURE_VERSION, &[value, b"v3"]);
-        assert_eq!(
-            signature_version(&doubled),
-            SignatureVersion::Malformed,
-            "{value:?}"
-        );
+        assert_eq!(classify(&doubled), malformed, "{value:?}");
     }
-    assert_eq!(
-        signature_version(&HeaderMap::new()),
-        SignatureVersion::Malformed
-    );
-    let obs_text = headers(&IRIS_SIGNATURE_VERSION, &[b"v3\xff"]);
-    assert_eq!(signature_version(&obs_text), SignatureVersion::Unknown);
+    assert_eq!(classify(&HeaderMap::new()), malformed);
 }
 
 #[test]
 fn message_id_header_requires_one_canonical_value() {
     let at_limit = "a".repeat(256);
     let over_limit = "a".repeat(257);
-    let cases: [MessageIdCase<'_>; 7] = [
-        (b"", None),
+    let cases = [
+        (b"".as_slice(), None),
         (b" \t", None),
         (
             "\u{2003}room:42/message_8.1-3\t".as_bytes(),
@@ -70,11 +65,19 @@ fn message_id_header_requires_one_canonical_value() {
     ];
     for (value, expected) in cases {
         let single = headers(&IRIS_MESSAGE_ID, &[value]);
-        assert_eq!(message_id_header(&single), expected, "{value:?}");
+        assert_eq!(
+            message_id_header(single_value(&single, &IRIS_MESSAGE_ID)),
+            expected,
+            "{value:?}"
+        );
         let doubled = headers(&IRIS_MESSAGE_ID, &[value, value]);
-        assert_eq!(message_id_header(&doubled), None, "{value:?}");
+        assert_eq!(
+            message_id_header(single_value(&doubled, &IRIS_MESSAGE_ID)),
+            None,
+            "{value:?}"
+        );
     }
-    assert_eq!(message_id_header(&HeaderMap::new()), None);
+    assert_eq!(message_id_header(None), None);
 }
 
 #[test]
@@ -99,10 +102,10 @@ fn signed_headers_and_host_must_not_repeat() {
     let repeated = headers(&IRIS_SIGNATURE, &[b"sig", b"forged"]);
     assert_eq!(
         (
-            unique_value(&single, &IRIS_SIGNATURE),
-            unique_value(&repeated, &IRIS_SIGNATURE)
+            signed_text(single_value(&single, &IRIS_SIGNATURE)),
+            signed_text(single_value(&repeated, &IRIS_SIGNATURE))
         ),
-        ("sig", "")
+        (Ok("sig"), Err(HeaderError::Invalid))
     );
     let origin_form: http::Uri = "/webhook".parse().expect("uri");
     let absolute: http::Uri = "http://iris.test/webhook".parse().expect("uri");
@@ -114,13 +117,14 @@ fn signed_headers_and_host_must_not_repeat() {
             request_authority(&origin_form, &two_hosts),
             request_authority(&absolute, &two_hosts),
         ],
-        [Some("bot.test"), None, None]
+        [Some(parse_authority("bot.test").unwrap()), None, None]
     );
 }
 
 #[test]
 fn authority_and_host_must_agree_across_all_http_versions() {
     let authority: http::Uri = "https://iris.test/webhook".parse().expect("uri");
+    let expected = Some(parse_authority("iris.test").unwrap());
     let host = |value: &'static [u8]| headers(&http::header::HOST, &[value]);
     let (other, same, cased, empty) = (
         host(b"evil.test"),
@@ -136,13 +140,7 @@ fn authority_and_host_must_agree_across_all_http_versions() {
             request_authority(&authority, &HeaderMap::new()),
             request_authority(&authority, &empty),
         ],
-        [
-            None,
-            Some("iris.test"),
-            Some("iris.test"),
-            Some("iris.test"),
-            Some("iris.test"),
-        ]
+        [None, expected, expected, expected, expected]
     );
 }
 

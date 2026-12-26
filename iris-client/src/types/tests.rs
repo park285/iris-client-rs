@@ -54,8 +54,27 @@ fn reply_request_json_omits_empty_options() {
         ),
     ];
     for (request, expected) in cases {
-        assert_eq!(serde_json::to_value(&request).expect("encode"), expected);
+        let mut body = Vec::new();
+        request.write_json(&mut body).expect("encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(value, expected);
     }
+}
+
+#[test]
+fn rich_text_escapes_room_and_data_without_changing_signed_field_order() {
+    let request = ReplyRequest {
+        kind: "richtext",
+        room: "방\"\\",
+        data: "\0\n\t\",\"type\":\"text",
+        ..text_request(Some("fixture-id"), Some("42"))
+    };
+    let mut body = Vec::new();
+    request.write_json(&mut body).expect("encode");
+    assert_eq!(
+        body,
+        r#"{"clientRequestId":"fixture-id","type":"richtext","room":"방\"\\","data":"\u0000\n\t\",\"type\":\"text","threadId":"42"}"#.as_bytes()
+    );
 }
 
 #[test]
@@ -74,9 +93,11 @@ fn reply_request_json_encodes_numeric_and_text_mentions() {
             .expect("text mention"),
     ];
     request.mentions = &mentions;
+    let mut body = Vec::new();
+    request.write_json(&mut body).expect("encode");
     assert_eq!(
-        serde_json::to_string(&request).expect("encode"),
-        r#"{"type":"text","room":"room-a","data":"@홍길동 hello","mentions":[{"userId":123456789,"nickname":"홍길동"},{"userId":987654321,"at":[1],"len":3},{"userId":"talk-text-id","nickname":"홍길동"}]}"#
+        body,
+        r#"{"type":"text","room":"room-a","data":"@홍길동 hello","mentions":[{"userId":123456789,"nickname":"홍길동"},{"userId":987654321,"at":[1],"len":3},{"userId":"talk-text-id","nickname":"홍길동"}]}"#.as_bytes()
     );
 }
 
@@ -106,39 +127,42 @@ fn media_metadata_json_keeps_manifest_shape() {
         kind: "image",
         room: "room-a",
         thread_id: None,
-        images: Some(Vec::new()),
+        images: Some(&[]),
         files: None,
     };
     assert_eq!(
         serde_json::to_string(&empty).expect("encode"),
         r#"{"clientRequestId":"chatbotrs:log-42:image-v1","type":"image","room":"room-a","images":[]}"#
     );
+    let images = [
+        PartSpec {
+            index: 0,
+            data: &Bytes::from_static(b"a"),
+            content_type: "image/jpeg",
+            file_name: None,
+        },
+        PartSpec {
+            index: 1,
+            data: &Bytes::from_static(b"bc"),
+            content_type: "image/png",
+            file_name: None,
+        },
+    ];
     let multiple = MediaMetadata {
         client_request_id: None,
         kind: "image_multiple",
         room: "room-a",
         thread_id: Some("12345"),
-        images: Some(vec![
-            PartSpec {
-                index: 0,
-                sha256_hex: "aaa".to_owned(),
-                byte_length: 100,
-                content_type: "image/jpeg",
-                file_name: None,
-            },
-            PartSpec {
-                index: 1,
-                sha256_hex: "bbb".to_owned(),
-                byte_length: 200,
-                content_type: "image/png",
-                file_name: None,
-            },
-        ]),
+        images: Some(&images),
         files: None,
     };
     assert_eq!(
         serde_json::to_string(&multiple).expect("encode"),
-        r#"{"type":"image_multiple","room":"room-a","threadId":"12345","images":[{"index":0,"sha256Hex":"aaa","byteLength":100,"contentType":"image/jpeg"},{"index":1,"sha256Hex":"bbb","byteLength":200,"contentType":"image/png"}]}"#
+        concat!(
+            r#"{"type":"image_multiple","room":"room-a","threadId":"12345","images":["#,
+            r#"{"index":0,"sha256Hex":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb","byteLength":1,"contentType":"image/jpeg"},"#,
+            r#"{"index":1,"sha256Hex":"1e0bbd6c686ba050b8eb03ffeedc64fdc9d80947fce821abbe5d6dc8d252c5ac","byteLength":2,"contentType":"image/png"}]}"#,
+        )
     );
 }
 
@@ -193,20 +217,17 @@ fn reply_status_snapshot_decodes_typed_state_and_optional_detail() {
     .expect("decode");
     assert_eq!(completed.state, ReplyState::HandoffCompleted);
     assert_eq!(completed.detail, None);
-    assert_known_reply_states_decode();
-}
-
-fn assert_known_reply_states_decode() {
-    let queued: ReplyStatusSnapshot = decode(br#"{"state":"queued"}"#).expect("queued");
-    assert_eq!(queued.state, ReplyState::Queued);
-    let preparing: ReplyStatusSnapshot = decode(br#"{"state":"preparing"}"#).expect("preparing");
-    assert_eq!(preparing.state, ReplyState::InFlight);
-    let prepared: ReplyStatusSnapshot = decode(br#"{"state":"prepared"}"#).expect("prepared");
-    assert_eq!(prepared.state, ReplyState::InFlight);
-    let sending: ReplyStatusSnapshot = decode(br#"{"state":"sending"}"#).expect("sending");
-    assert_eq!(sending.state, ReplyState::InFlight);
-    let failed: ReplyStatusSnapshot = decode(br#"{"state":"failed"}"#).expect("failed");
-    assert_eq!(failed.state, ReplyState::Failed);
+    for (name, expected) in [
+        ("queued", ReplyState::Queued),
+        ("preparing", ReplyState::InFlight),
+        ("prepared", ReplyState::InFlight),
+        ("sending", ReplyState::InFlight),
+        ("failed", ReplyState::Failed),
+    ] {
+        let body = format!(r#"{{"state":"{name}"}}"#);
+        let snapshot: ReplyStatusSnapshot = decode(body.as_bytes()).expect("known state");
+        assert_eq!(snapshot.state, expected, "{name}");
+    }
 }
 
 #[test]

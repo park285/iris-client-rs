@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use crate::mime::{consume_token, parse_media_type};
+use crate::mime::consume_token;
 
 type Consumed<'a> = (Cow<'a, str>, &'a str);
 
@@ -18,8 +18,7 @@ const fn is_quoted_pair_char(character: char) -> bool {
 }
 
 fn consume_escaped(quoted: &str, prefix_end: usize) -> Option<Consumed<'_>> {
-    let mut value = String::with_capacity(quoted.len());
-    value.push_str(&quoted[..prefix_end]);
+    let mut value = quoted[..prefix_end].to_owned();
     let mut characters = quoted[prefix_end..].char_indices();
     while let Some((offset, character)) = characters.next() {
         match character {
@@ -88,32 +87,6 @@ fn insert_parameter<'a>(
     }
 }
 
-fn valid_many_parameters<'a>(
-    first: Parameter<'a>,
-    second: Parameter<'a>,
-    mut rest: &'a str,
-) -> bool {
-    let mut seen: HashMap<String, Cow<'a, str>> = HashMap::new();
-    let _ = insert_parameter(&mut seen, first);
-    if !insert_parameter(&mut seen, second) {
-        return false;
-    }
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return true;
-        }
-        let Some(parameter) = consume_parameter(rest) else {
-            return rest.trim() == ";";
-        };
-        let next = parameter.rest;
-        if !insert_parameter(&mut seen, parameter) {
-            return false;
-        }
-        rest = next;
-    }
-}
-
 fn valid_parameters(parameters: &str) -> bool {
     let rest = parameters.trim_start();
     if rest.is_empty() {
@@ -129,18 +102,31 @@ fn valid_parameters(parameters: &str) -> bool {
     let Some(second) = consume_parameter(rest) else {
         return rest.trim() == ";";
     };
-    if first.name.eq_ignore_ascii_case(second.name) && first.value != second.value {
+    let mut rest = second.rest.trim_start();
+    if rest.is_empty() {
+        return !first.name.eq_ignore_ascii_case(second.name) || first.value == second.value;
+    }
+    let mut seen = HashMap::new();
+    let _ = insert_parameter(&mut seen, first);
+    if !insert_parameter(&mut seen, second) {
         return false;
     }
-    let rest = second.rest.trim_start();
-    rest.is_empty() || valid_many_parameters(first, second, rest)
+    while !rest.is_empty() {
+        let Some(parameter) = consume_parameter(rest) else {
+            return rest.trim_end() == ";";
+        };
+        rest = parameter.rest.trim_start();
+        if !insert_parameter(&mut seen, parameter) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn is_json(value: &str) -> bool {
-    let Some((top, subtype, rest)) = parse_media_type(value) else {
+    const JSON: &str = "application/json";
+    let Some((base, rest)) = value.trim_start().split_at_checked(JSON.len()) else {
         return false;
     };
-    top.eq_ignore_ascii_case("application")
-        && subtype.eq_ignore_ascii_case("json")
-        && valid_parameters(rest)
+    base.eq_ignore_ascii_case(JSON) && valid_parameters(rest)
 }
