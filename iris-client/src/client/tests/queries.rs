@@ -86,6 +86,43 @@ async fn nickname_search_uses_canonical_query_encoding() {
 }
 
 #[tokio::test]
+async fn recent_messages_keep_empty_filters_in_the_signed_body() {
+    use crate::{MessageCursor, QueryRecentMessagesRequest};
+
+    let server = echoing(r#"{"chatId":42,"messages":[]}"#).await;
+    let client = server.client();
+    let query = QueryRecentMessagesRequest::new(42);
+    client
+        .query_recent_messages(&query)
+        .await
+        .expect("unfiltered");
+    let query = query
+        .with_cursor(MessageCursor::After(11))
+        .with_thread_id("")
+        .with_chat_log_ids(vec![]);
+    client
+        .query_recent_messages(&query)
+        .await
+        .expect("empty filters");
+    let query = query
+        .with_cursor(MessageCursor::Before(20))
+        .with_thread_id("7")
+        .with_chat_log_ids(vec!["33".into()]);
+    client.query_recent_messages(&query).await.expect("before");
+    let requests = server.protected();
+    assert!(requests.iter().all(super::support::Recorded::signed));
+    assert_eq!(requests[0].json(), serde_json::json!({"chatId":42}));
+    assert_eq!(
+        requests[1].json(),
+        serde_json::json!({"chatId":42,"afterId":11,"threadId":"","chatLogIds":[]})
+    );
+    assert_eq!(
+        requests[2].json(),
+        serde_json::json!({"chatId":42,"beforeId":20,"threadId":"7","chatLogIds":["33"]})
+    );
+}
+
+#[tokio::test]
 async fn room_events_query_is_sorted_and_omits_unset_filters() {
     let server = echoing("[]").await;
     let client = server.client();

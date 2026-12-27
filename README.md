@@ -23,6 +23,7 @@ use iris_client::Client;
 |---|---|---|
 | 클라이언트 | `iris_client::Client::builder()` | `base_url`, `bot_token`, `transport`, `timeout`, `h3_ca_cert_file`, `h3_server_name`, `h3_dial_guard` 설정(`Duration::ZERO` 거부) |
 | 발송 | `ReplyPayload`, `ReplyMeta`, `TextOptions`, `ImageOptions`, `FileOptions` | 메시지 종류별 타입 안전 발송(`ReplyFile::new` 생성 시 검증) |
+| 상태 확인 | `Client::ping()` | `GET /ready`가 200일 때만 성공합니다. 프로세스 생존 여부만 보는 `/health`와 다릅니다. |
 | 다이얼 가드 | `iris_client::BaseUrlDialGuard::new`, `DialGuardOptions` | `base_url` 기준 HTTP/3 연결 대상 제한(`max_stale` 상한 강제) |
 | 웹훅 수신 | `iris_client::webhook::Handler::builder` | 서명과 본문을 검증하고 호출자가 제공한 중복 저장소와 접수기에 처리를 맡깁니다. |
 | 메시지 해석 | `decode_message`, `MessageContext` | `decode_message`는 본문의 형식과 필드를 검사합니다. HTTP 헤더와 서명은 검사하지 않습니다. |
@@ -45,6 +46,22 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 
 답장 재발급은 `send_with_reissue(base, derive, is_pre_handoff_conflict, send)`가 맡습니다. 세대 0은 `base.trim()`을 보냅니다. 인계 전 충돌이면 `derive`에 공백을 제거한 원래 ID와 다음 세대를 넘깁니다. 마지막 세대는 `REPLY_REISSUE_MAX_GENERATIONS`입니다. 실패는 `ReissueFailure`의 `Rejected`, `Exhausted`, `Underivable`로 나뉩니다.
 
+## 미출시 API로 옮기기
+
+`QueryRecentMessagesRequest`는 생략한 `chat_log_ids`(`None`)와 빈 목록(`Some(vec![])`)을 구분합니다. 빈 목록은 0건을 요청하며 `with_thread_id("")`도 빈 문자열 조건을 유지합니다. `after_id`와 `before_id` 대신 `with_cursor(MessageCursor::After(id))` 또는 `MessageCursor::Before(id)`를 씁니다.
+
+```rust
+use iris_client::{ClientRequestId, TextOptions};
+
+let options = TextOptions::new().with_client_request_id(ClientRequestId::new("bot:message:123")?);
+let receipt = client.send_message("123", "안녕하세요", &options).await?;
+let status = client.get_reply_status(receipt.request_id()).await?;
+```
+
+모든 `send_*`의 성공값은 `ReplyReceipt`입니다. `202`, `success=true`, `delivery=queued`, 조회 가능한 `requestId`, 요청한 방과 종류를 확인합니다. 중복 접수도 인계 성공은 아닙니다. `ClientRequestId`는 발신자가 정하는 멱등성 키이고, `RequestId`는 서버가 준 조회 키입니다. 저장할 때 `receipt.into_request_id().into_string()`을 사용합니다. 응답 계약 위반(`is_invalid_reply_receipt()`)은 미접수가 아니라 결과 불명입니다.
+
+`ReplyState::InFlight` 대신 `Preparing`, `Prepared`, `Sending`을 그대로 받습니다. 대기 여부만 필요하면 `is_pending()`을 사용하세요. `OutcomeUnknown`은 서버가 결과를 확인할 수 없다는 뜻이며 `Unknown(String)`은 아직 모르는 상태입니다. 어느 쪽도 새 ID 발급의 근거가 아닙니다.
+
 ## 동작 세부 규칙
 
 - 미디어의 `offset`은 0 이상 30 MiB 미만이고 실제 파일 끝보다 앞서야 합니다. `length`는 1바이트 이상 512 KiB 이하의 요청 상한입니다. 30 MiB 파일에서 끝까지 100바이트가 남은 위치에 512 KiB를 요청하면 마지막 100바이트와 `eof=true`를 받습니다.
@@ -57,7 +74,8 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 - 시스템 시계가 Unix epoch보다 앞서면 0으로 서명하지 않고 오류를 돌려줍니다.
 - webhook 수락기(admitter)가 오류를 내거나 제한 시간을 넘기면 503 응답과 함께 `tracing` 경고를 남깁니다. UTF-8이 아닌 헤더 값은 없는 값으로 보며, 미인증 요청에는 `401`을 우선 반환하고 서명 검증 이후 `Content-Type` 미충족 시 Nonce를 소진하지 않고 `415`를 반환합니다.
 - 요청에 `Accept-Encoding`·`User-Agent`를 자동으로 넣지 않으며 로그는 `tracing`으로 남깁니다.
-- 인증 갱신은 401과 `AUTH_EPOCH_MISMATCH`가 함께 확인될 때만 허용합니다. 새 ID를 사용하는 재발급은 표준 판정 기준으로 409와 `CLIENT_REQUEST_ID_FAILED`가 함께 확인될 때만 진행합니다. 429 응답이나 전송 오류 재시도는 `Error::is_retryable`과 `HttpError::retry_after()`를 보는 호출부가 정합니다.
+- 인증 갱신은 401과 `AUTH_EPOCH_MISMATCH`가 함께 확인될 때만 허용합니다. `Error::reply_conflict()`로 409를 구분합니다. `Error::is_reissuable_reply`는 별도 사유 없는 `CLIENT_REQUEST_ID_FAILED`에만 참입니다. `RoomNotJoined`라면 `HttpError::failed_request_id()`로 원래 영수증을 확인할 수 있습니다. 이전 서버에는 사유와 ID가 없을 수 있습니다.
+- `is_retryable()`은 미발신 증거가 아닙니다. `is_not_sent()`를 구분하고, 이미 접수됐을 수 있는 요청은 보존 기간 내 같은 ID와 같은 본문을 재현할 수 있을 때만 서비스 정책에 따라 재시도합니다. 502·503만으로는 새 ID를 발급하지 않습니다.
 - `Client::close`가 실행되기 시작하면 모든 clone에서 새 요청을 거부하며 `Error::is_closed()`·`is_not_sent()`는 참, `is_retryable()`은 거짓입니다. HTTP/1.1 상태 확인에도 적용됩니다. 종료를 기다리는 future를 취소해도 H3 전송기 정리는 계속되며 다음 `close`가 같은 정리의 완료를 기다립니다. 정리 작업의 runtime이 종료되면 다음 runtime의 `close`가 정리를 다시 완료합니다. HTTP/1.1 종료는 runtime 없이 즉시 완료합니다. 이미 발신한 요청의 결과는 유지하며 HTTP/1.1 진행 요청의 완료를 기다리는 보장은 없습니다.
 - `Error`는 `thiserror` 기반 대수적 `#[non_exhaustive] ErrorKind`를 사용하며 `Display`에 전체 원인 체인을 출력합니다(`chain_text` 재노출). `HttpError`·`TransportError`의 `url()`·`body()`는 생성 시점에 비밀 값을 마스킹해 저장합니다.
 

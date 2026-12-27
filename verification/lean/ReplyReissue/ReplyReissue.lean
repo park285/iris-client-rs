@@ -5,16 +5,22 @@ namespace ReplyReissue
 structure Failure where
   status : Nat
   code : Option String
+  reason : Option String
   deriving DecidableEq
 
 def conflict (e : Failure) : Bool :=
-  e.status == 409 && e.code == some "CLIENT_REQUEST_ID_FAILED"
+  e.status == 409 && e.code == some "CLIENT_REQUEST_ID_FAILED" && e.reason == none
 
 def preHandoff (e : Failure) : Prop :=
-  e.status = 409 ∧ e.code = some "CLIENT_REQUEST_ID_FAILED"
+  (e.status = 409 ∧ e.code = some "CLIENT_REQUEST_ID_FAILED") ∧ e.reason = none
 
 theorem conflict_exact (e : Failure) : conflict e = true ↔ preHandoff e := by
   simp [conflict, preHandoff]
+
+theorem reason_blocks_reissue (e : Failure) (h : e.reason ≠ none) : conflict e = false := by
+  cases decision : conflict e with
+  | false => rfl
+  | true => exact (h ((conflict_exact e).mp decision).2).elim
 
 inductive Outcome
   | accepted (receipt : Nat)

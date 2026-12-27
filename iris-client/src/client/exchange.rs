@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use super::Inner;
 use super::request::{Call, Signed};
 use super::retry_after::parse_retry_after;
+use crate::RequestId;
 use crate::endpoint::BaseEndpoint;
 use crate::error::{
     AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError, redacted_url,
@@ -149,16 +150,21 @@ impl Inner {
 
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.check_open()?;
-        self.request_typed(&Call::get(path)).await
+        self.request_typed(&Call::get(path))
+            .await
+            .map(|(_, value)| value)
     }
 
     pub(super) async fn request_typed<T: DeserializeOwned>(
         &self,
         call: &Call<'_>,
-    ) -> Result<T, Error> {
+    ) -> Result<(u16, T), Error> {
         let deadline = Instant::now() + self.timeout;
         let Incoming {
-            mut body, headers, ..
+            mut body,
+            headers,
+            status,
+            ..
         } = self.exchange(call, deadline).await?;
         let first = read_first_value(&mut body, deadline, headers)
             .await
@@ -175,7 +181,7 @@ impl Inner {
         drain(&mut body, trailer, drain_deadline, deadline)
             .await
             .map_err(|error| trailer_failure(call, error))?;
-        Ok(value)
+        Ok((status, value))
     }
 
     pub(super) async fn request_media(
@@ -426,15 +432,29 @@ pub(super) async fn read_capped(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CodeDocument {
-    #[serde(default, deserialize_with = "json::nullable")]
     code: String,
+    #[serde(default, deserialize_with = "present_string")]
+    reason: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    request_id: Option<String>,
 }
 
-pub fn parse_http_error_code(payload: &[u8]) -> Option<String> {
-    let document = json::decode::<CodeDocument>(payload).ok()?;
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+fn parse_http_error(payload: &[u8]) -> Option<CodeDocument> {
+    let mut document = json::decode::<CodeDocument>(payload).ok()?;
     let code = document.code.trim();
-    if code == AUTH_EPOCH_MISMATCH_CODE && code != document.code {
+    if matches!(
+        code,
+        AUTH_EPOCH_MISMATCH_CODE | crate::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED
+    ) && code != document.code
+    {
         return None;
     }
     let valid = !code.is_empty()
@@ -445,11 +465,10 @@ pub fn parse_http_error_code(payload: &[u8]) -> Option<String> {
     if !valid {
         return None;
     }
-    if code.len() == document.code.len() {
-        Some(document.code)
-    } else {
-        Some(code.to_owned())
+    if code.len() != document.code.len() {
+        document.code = code.to_owned();
     }
+    Some(document)
 }
 
 pub(super) struct ErrorBody {
@@ -495,12 +514,21 @@ pub async fn read_error_response(
 ) -> HttpError {
     let retry_after = retry_after_of(&incoming.headers);
     let body = read_error_body_capped(&mut incoming.body, deadline, ERROR_BODY_PARSE_MAX).await;
-    let code = if body.complete {
-        parse_http_error_code(body.bytes())
-    } else {
-        None
-    };
-    HttpError::from_response(incoming.status, path, body.bytes())
-        .with_retry_after(retry_after)
-        .with_code(code)
+    let mut failure =
+        HttpError::from_response(incoming.status, path, body.bytes()).with_retry_after(retry_after);
+    if body.complete
+        && let Some(document) = parse_http_error(body.bytes())
+    {
+        failure = failure.with_code(Some(document.code));
+        if incoming.status == 409
+            && failure.code() == Some(crate::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
+        {
+            let request_id = document.request_id.map(RequestId::new).transpose();
+            failure = match request_id {
+                Ok(id) => failure.with_reply_failure(document.reason.as_deref(), id),
+                Err(_) => failure.with_code(None),
+            };
+        }
+    }
+    failure
 }

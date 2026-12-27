@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use super::{
     BodyBuffer, RESPONSE_READ_AHEAD_BYTES, ResponseBuffer, TRAILER_MAX_BYTES,
-    TYPED_RESPONSE_MAX_BYTES, Trailer, parse_http_error_code,
+    TYPED_RESPONSE_MAX_BYTES, Trailer, parse_http_error,
 };
 use crate::error::{ErrorKind, HttpError};
 
@@ -128,7 +128,9 @@ fn error_code_accepts_bounded_token_values() {
     ];
     for (body, expected) in &cases {
         assert_eq!(
-            parse_http_error_code(body.as_bytes()).as_deref(),
+            parse_http_error(body.as_bytes())
+                .map(|value| value.code)
+                .as_deref(),
             Some(*expected),
             "{body}"
         );
@@ -150,7 +152,7 @@ fn error_code_rejects_low_trust_values() {
         r#"{"code":"AUTH_EPOCH_MISMATCH\n"}"#,
     ];
     for body in cases {
-        assert_eq!(parse_http_error_code(body.as_bytes()), None, "{body}");
+        assert!(parse_http_error(body.as_bytes()).is_none(), "{body}");
     }
 }
 

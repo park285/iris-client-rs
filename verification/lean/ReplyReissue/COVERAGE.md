@@ -4,7 +4,7 @@
 
 | 구현 경계 | 증명 |
 |---|---|
-| `iris-client/src/error.rs`의 `client_request_id_conflict_code`, `is_pre_handoff_client_request_id_conflict` | `conflict_exact`은 표준 판정이 409와 정확한 `CLIENT_REQUEST_ID_FAILED` 조합과 동치임을 보인다. |
+| `iris-client/src/error.rs`의 `reply_conflict`, `is_reissuable_reply`와 `error/http.rs` | `conflict_exact`은 표준 판정이 409와 정확한 `CLIENT_REQUEST_ID_FAILED`, 실패 사유 없음의 조합과 동치임을 보인다. `reason_blocks_reissue`는 사유가 있으면 세대를 올리지 못함을 보인다. |
 | `iris-client/src/reply.rs`의 `send_with_reissue` | `run_valid`는 모든 결과열에 대해 실행 이력이 `Valid`의 종결 또는 진행 규칙을 따른다는 것을 보인다. 다음 단계에는 직전의 정해진 충돌과 파생 성공이 모두 필요하다. 실패 세대, 수락 영수증, 소진 오류와 파생 실패의 두 원인을 보존한다. |
 | 같은 함수의 세대 증가 | `Valid.generations`는 임의의 시작 세대에서 호출 번호가 연속이고 호출 수가 남은 세대 예산 + 1 이하임을 증명한다. `max_three`는 세대 0과 예산 2에 적용한다. |
 | `has_reissue_suffix`, `reissued_client_request_id`, `client.rs`의 `validate_client_request_id`와 `request_id_byte` | `suffix_distinct`, `candidate_length`, `reissue_exact`, `no_nested_suffix`는 허용된 두 접미사의 구별, 후보 길이 8~160과 원본 길이 5~157의 대응, 허용 문자와 접미사 중첩 거절을 다룬다. |
@@ -19,6 +19,8 @@
 갱신 여부는 세대별 불리언이며 전송 전 실패는 1회로 과대계상할 수 있다.
 실제 갱신 상한은 [ClientEpochRefresh](../../tla/ClientEpochRefresh/COVERAGE.md)와 대조한다.
 별도 epoch 조회나 전송 계층 내부의 재연결은 이 횟수에 포함되지 않는다.
+
+`client/exchange.rs`가 완전한 오류 본문에서 해석한 값만 증명의 입력입니다. 올바르지 않은 `reason`이나 `requestId`는 재발급 가능한 코드로 넘기지 않습니다. 방 미참여와 미래의 사유, 잘못된 본문, 202 영수증 검증은 `client/tests/outcome.rs`와 서버 계약 벡터가 확인합니다.
 
 입력 ID는 공백 제거가 끝난 바이트열이며 세대 0은 파생 검사를 거치지 않는다.
 `Bool`은 유효한 파생 세대 1·2를 구분한다.

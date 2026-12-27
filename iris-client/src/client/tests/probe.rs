@@ -224,7 +224,8 @@ async fn ping_sends_one_unsigned_ready_probe() {
 #[tokio::test]
 async fn ping_status_errors_are_not_retried() {
     for (status, permanent, retryable) in [
-        (404_u16, true, false),
+        (202_u16, false, false),
+        (404, true, false),
         (401, true, false),
         (503, false, true),
     ] {

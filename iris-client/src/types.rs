@@ -178,6 +178,14 @@ impl QueryMemberStatsRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum MessageCursor {
+    #[serde(rename = "afterId")]
+    After(i64),
+    #[serde(rename = "beforeId")]
+    Before(i64),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -185,18 +193,16 @@ pub struct QueryRecentMessagesRequest {
     pub chat_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<NonZeroU32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub after_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before_id: Option<i64>,
+    #[serde(flatten)]
+    pub cursor: Option<MessageCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_created_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until_created_at: Option<i64>,
-    #[serde(skip_serializing_if = "is_empty_text")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    #[serde(rename = "chatLogIds", skip_serializing_if = "Vec::is_empty")]
-    pub chat_log_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_log_ids: Option<Vec<String>>,
 }
 
 impl QueryRecentMessagesRequest {
@@ -204,12 +210,11 @@ impl QueryRecentMessagesRequest {
         Self {
             chat_id,
             limit: None,
-            after_id: None,
-            before_id: None,
+            cursor: None,
             since_created_at: None,
             until_created_at: None,
             thread_id: None,
-            chat_log_ids: Vec::new(),
+            chat_log_ids: None,
         }
     }
 
@@ -220,14 +225,8 @@ impl QueryRecentMessagesRequest {
     }
 
     #[must_use]
-    pub const fn with_after_id(mut self, after_id: i64) -> Self {
-        self.after_id = Some(after_id);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_before_id(mut self, before_id: i64) -> Self {
-        self.before_id = Some(before_id);
+    pub const fn with_cursor(mut self, cursor: MessageCursor) -> Self {
+        self.cursor = Some(cursor);
         self
     }
 
@@ -251,7 +250,7 @@ impl QueryRecentMessagesRequest {
 
     #[must_use]
     pub fn with_chat_log_ids(mut self, chat_log_ids: Vec<String>) -> Self {
-        self.chat_log_ids = chat_log_ids;
+        self.chat_log_ids = Some(chat_log_ids);
         self
     }
 }

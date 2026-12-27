@@ -2,6 +2,9 @@
 
 ## 미출시
 
+- **호환성 변경:** 발송 시 `ClientRequestId`를 사용하며 `send_*`는 방·종류와 202 접수를 확인한 `ReplyReceipt`를 반환합니다. `Error::reply_conflict()`로 충돌을 구분하며 방 미참여나 알 수 없는 사유에는 새 ID를 발급하지 않습니다.
+- 답장 상태는 `Preparing`, `Prepared`, `Sending`, `OutcomeUnknown`을 구분합니다. 조회 커서는 `MessageCursor`로 한 방향만 지정합니다. 빈 ID 목록과 빈 스레드 조건이 생략되지 않습니다.
+
 ## v0.4.0 - 2026-12-26
 
 - **호환성 변경:** `/media/chunk`가 원본 바이트와 `X-Iris-Media` 헤더를 반환하는 Iris가 필요합니다. `MediaChunkResponse.chunk_base64` 대신 `chunk`(`bytes::Bytes`)를 사용하세요. 응답 타입에서 Serde 직렬화·역직렬화 구현을 제거했습니다. `Content-Length`가 중복되거나 실제 수신 길이와 다르면 거절합니다.

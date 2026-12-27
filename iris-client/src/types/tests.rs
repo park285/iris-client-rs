@@ -202,10 +202,7 @@ fn reply_status_snapshot_decodes_typed_state_and_optional_detail() {
         br#"{"requestId":"req-001","state":"outcome_unknown","updatedAtEpochMs":1711612800000,"detail":"external send outcome is unknown; automatic replay disabled"}"#,
     )
     .expect("decode");
-    assert_eq!(
-        unknown.state,
-        ReplyState::Unknown("outcome_unknown".to_owned())
-    );
+    assert_eq!(unknown.state, ReplyState::OutcomeUnknown);
     assert_eq!(unknown.updated_at_epoch_ms, 1_711_612_800_000);
     assert_eq!(
         unknown.detail.as_deref(),
@@ -219,14 +216,20 @@ fn reply_status_snapshot_decodes_typed_state_and_optional_detail() {
     assert_eq!(completed.detail, None);
     for (name, expected) in [
         ("queued", ReplyState::Queued),
-        ("preparing", ReplyState::InFlight),
-        ("prepared", ReplyState::InFlight),
-        ("sending", ReplyState::InFlight),
+        ("preparing", ReplyState::Preparing),
+        ("prepared", ReplyState::Prepared),
+        ("sending", ReplyState::Sending),
+        ("outcome_unknown", ReplyState::OutcomeUnknown),
+        (
+            "future_state",
+            ReplyState::Unknown("future_state".to_owned()),
+        ),
         ("failed", ReplyState::Failed),
     ] {
         let body = format!(r#"{{"state":"{name}"}}"#);
         let snapshot: ReplyStatusSnapshot = decode(body.as_bytes()).expect("known state");
         assert_eq!(snapshot.state, expected, "{name}");
+        assert_eq!(serde_json::to_value(&snapshot.state).unwrap(), name);
     }
 }
 
@@ -235,7 +238,7 @@ fn reply_payload_and_file_enforce_valid_construction() {
     let file = ReplyFile::new("note.txt", "TEXT/Plain", Bytes::from_static(b"hi")).expect("file");
     assert_eq!(file.content_type().as_str(), "text/plain");
     let _meta = ReplyMeta::new()
-        .with_client_request_id("req-12345678")
+        .with_client_request_id(crate::ClientRequestId::new("req-12345678").unwrap())
         .with_thread_id("42");
     let png = MediaContentType::try_from("image/png").expect("mime");
     let payload = ReplyPayload::image(Bytes::from_static(b"data"), Some(png));
@@ -313,10 +316,33 @@ fn nickname_history_search_response_decodes() {
 }
 
 #[test]
-fn recent_messages_request_omits_empty_filters() {
+fn recent_messages_request_omits_unspecified_filters() {
     let request = QueryRecentMessagesRequest::new(1).with_limit(NonZeroU32::new(50).expect("nz"));
     assert_eq!(
         serde_json::to_string(&request).expect("encode"),
         r#"{"chatId":1,"limit":50}"#
     );
+}
+
+#[test]
+fn client_id_and_server_receipt_have_different_boundaries() {
+    use crate::{ClientRequestId, RequestId, reissued_client_request_id};
+
+    assert!(RequestId::new("a").is_ok());
+    assert!(ClientRequestId::new("a").is_err());
+    assert!(RequestId::new("  receipt  ").is_err());
+    let id = ClientRequestId::new("  client-1  ").unwrap();
+    assert_eq!(id.as_str(), "client-1");
+    for length in 157..=161 {
+        let id = ClientRequestId::new("a".repeat(length));
+        assert_eq!(id.is_ok(), length <= 160);
+        if let Ok(id) = id {
+            for generation in 1..=2 {
+                assert_eq!(
+                    reissued_client_request_id(id.as_str(), generation).is_ok(),
+                    length <= 157
+                );
+            }
+        }
+    }
 }

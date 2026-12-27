@@ -116,6 +116,7 @@ pub enum ReplyStatusClass {
     Pending,
     HandoffCompleted,
     Failed,
+    OutcomeUnknown,
     Unknown,
 }
 
@@ -125,7 +126,8 @@ impl ReplyStatusClass {
             Self::Pending => "pending",
             Self::HandoffCompleted => "handoff_completed",
             Self::Failed => "failed",
-            Self::Unknown => "outcome_unknown",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -138,7 +140,10 @@ impl fmt::Display for ReplyStatusClass {
 
 pub const fn classify_reply_status(state: &ReplyState) -> ReplyStatusClass {
     match state {
-        ReplyState::Queued | ReplyState::InFlight => ReplyStatusClass::Pending,
+        ReplyState::Queued | ReplyState::Preparing | ReplyState::Prepared | ReplyState::Sending => {
+            ReplyStatusClass::Pending
+        }
+        ReplyState::OutcomeUnknown => ReplyStatusClass::OutcomeUnknown,
         ReplyState::HandoffCompleted => ReplyStatusClass::HandoffCompleted,
         ReplyState::Failed => ReplyStatusClass::Failed,
         ReplyState::Unknown(_) => ReplyStatusClass::Unknown,

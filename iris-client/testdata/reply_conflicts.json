@@ -2,5 +2,6 @@
   "status": 409,
   "payloadMismatch": "CLIENT_REQUEST_ID_PAYLOAD_MISMATCH",
   "previousFailed": "CLIENT_REQUEST_ID_FAILED",
+  "roomNotJoined": {"code":"CLIENT_REQUEST_ID_FAILED","reason":"room_not_joined","requestId":"reply-123"},
   "outcomeUnknown": "CLIENT_REQUEST_ID_OUTCOME_UNKNOWN"
 }

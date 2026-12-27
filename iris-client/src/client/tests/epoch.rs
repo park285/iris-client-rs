@@ -37,7 +37,8 @@ fn padded(length: usize) -> String {
 }
 
 fn keyed(id: &str) -> TextOptions {
-    TextOptions::new().with_client_request_id(id)
+    TextOptions::new()
+        .with_client_request_id(crate::ClientRequestId::new(id).expect("valid client id"))
 }
 
 async fn discovering(answer: Answer) -> Server {
@@ -169,7 +170,9 @@ async fn upload(client: &Client, call: Call) -> Result<(), Error> {
             .send_image(
                 "room-a",
                 first,
-                &ImageOptions::new().with_client_request_id("epoch-image-id"),
+                &ImageOptions::new().with_client_request_id(
+                    crate::ClientRequestId::new("epoch-image-id").expect("valid client id"),
+                ),
             )
             .await
             .map(drop),
@@ -177,7 +180,9 @@ async fn upload(client: &Client, call: Call) -> Result<(), Error> {
             .send_multiple_images(
                 "room-a",
                 &[first, second],
-                &ReplyMeta::new().with_client_request_id("epoch-images-id"),
+                &ReplyMeta::new().with_client_request_id(
+                    crate::ClientRequestId::new("epoch-images-id").expect("valid client id"),
+                ),
             )
             .await
             .map(drop),
@@ -185,7 +190,9 @@ async fn upload(client: &Client, call: Call) -> Result<(), Error> {
             .send_file(
                 "room-a",
                 &file,
-                &FileOptions::new().with_client_request_id("epoch-file-id"),
+                &FileOptions::new().with_client_request_id(
+                    crate::ClientRequestId::new("epoch-file-id").expect("valid client id"),
+                ),
             )
             .await
             .map(drop),
@@ -674,7 +681,7 @@ async fn h3_refresh_and_reissue_have_separate_budgets() {
     crate::send_with_reissue(
         " epoch-id ",
         crate::reissued_client_request_id,
-        Error::is_pre_handoff_client_request_id_conflict,
+        Error::is_reissuable_reply,
         |id, _| async move { sender.send_message("room-a", "hello", &keyed(&id)).await },
     )
     .await

@@ -2,14 +2,15 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
 
 use super::request::Call;
-use super::{Client, MIME_IMAGE_PNG, PATH_REPLY, validate_client_request_id};
+use super::{Client, MIME_IMAGE_PNG, PATH_REPLY};
+use crate::ReplyReceipt;
 use crate::error::Error;
 use crate::hmac::hex_into;
 use crate::mime::MediaContentType;
 use crate::multipart;
 use crate::types::{
-    FileOptions, ImageOptions, MediaMetadata, PartSpec, ReplyAcceptedResponse, ReplyFile,
-    ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, TextOptions,
+    FileOptions, ImageOptions, MediaMetadata, PartSpec, ReplyFile, ReplyMention, ReplyMeta,
+    ReplyPayload, ReplyRequest, TextOptions,
 };
 
 const ALLOWED_MEDIA_TYPES: [&str; 5] = [
@@ -39,10 +40,7 @@ struct CheckedMeta<'a> {
 }
 
 fn check_meta(meta: &ReplyMeta) -> Result<CheckedMeta<'_>, Error> {
-    let client_request_id = meta.client_request_id.as_deref().map(str::trim);
-    if let Some(id) = client_request_id {
-        validate_client_request_id(id)?;
-    }
+    let client_request_id = meta.client_request_id.as_deref();
     let thread_id = meta.thread_id.as_deref().map(thread_id_value).transpose()?;
     Ok(CheckedMeta {
         client_request_id,
@@ -139,7 +137,7 @@ impl Client {
         room: &str,
         payload: ReplyPayload<'_>,
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.inner.check_open()?;
         let kind = payload.kind_str();
         match payload {
@@ -171,7 +169,7 @@ impl Client {
         room: &str,
         message: &str,
         options: &TextOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.send_reply(
             room,
             ReplyPayload::text(message, &options.mentions),
@@ -185,7 +183,7 @@ impl Client {
         room: &str,
         markdown: &str,
         options: &TextOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.send_reply(
             room,
             ReplyPayload::rich_text(markdown, &options.mentions),
@@ -199,7 +197,7 @@ impl Client {
         room: &str,
         image: impl Into<Bytes>,
         options: &ImageOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.inner.check_open()?;
         let image = image.into();
         self.inner.check_open()?;
@@ -213,7 +211,7 @@ impl Client {
         image: Bytes,
         explicit: Option<&MediaContentType>,
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.send_images(ReplyPayload::IMAGE_KIND, room, &[image], explicit, meta)
             .await
             .map_err(|error| error.static_context("send iris image"))
@@ -224,7 +222,7 @@ impl Client {
         room: &str,
         images: &[Bytes],
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.send_reply(room, ReplyPayload::multiple_images(images), meta)
             .await
     }
@@ -234,7 +232,7 @@ impl Client {
         room: &str,
         file: &ReplyFile,
         options: &FileOptions,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         self.send_reply(room, ReplyPayload::file(file), &options.meta)
             .await
     }
@@ -246,7 +244,7 @@ impl Client {
         data: &str,
         mentions: &[ReplyMention],
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let request = ReplyRequest {
             client_request_id: checked.client_request_id,
@@ -262,7 +260,8 @@ impl Client {
             request.capacity_hint(),
             |out| request.write_json(out),
         )?;
-        self.inner.request_typed(&call).await
+        let (status, response) = self.inner.request_typed(&call).await?;
+        ReplyReceipt::from_response(status, response, room, kind)
     }
 
     async fn send_images(
@@ -272,7 +271,7 @@ impl Client {
         images: &[Bytes],
         explicit: Option<&MediaContentType>,
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         let checked =
             check_meta(meta).map_err(|error| error.static_context("validate send options"))?;
         multipart::validate_images(images)
@@ -310,7 +309,8 @@ impl Client {
                 .map_err(|error| error.static_context("validate multipart envelope"))?
         };
         let call = Call::upload(envelope, checked.client_request_id.is_some())?;
-        self.inner.request_typed(&call).await
+        let (status, response) = self.inner.request_typed(&call).await?;
+        ReplyReceipt::from_response(status, response, room, kind)
     }
 
     async fn send_reply_file(
@@ -319,7 +319,7 @@ impl Client {
         room: &str,
         file: &ReplyFile,
         meta: &ReplyMeta,
-    ) -> Result<ReplyAcceptedResponse, Error> {
+    ) -> Result<ReplyReceipt, Error> {
         let checked = check_meta(meta).map_err(|error| error.context("validate send options"))?;
         let envelope = {
             let metadata = encode_metadata(&MediaMetadata {
@@ -340,6 +340,7 @@ impl Client {
             )?
         };
         let call = Call::upload(envelope, checked.client_request_id.is_some())?;
-        self.inner.request_typed(&call).await
+        let (status, response) = self.inner.request_typed(&call).await?;
+        ReplyReceipt::from_response(status, response, room, kind)
     }
 }

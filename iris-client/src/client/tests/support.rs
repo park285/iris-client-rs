@@ -498,8 +498,25 @@ pub fn success_for(request: &Recorded) -> Reply {
         return media_reply(Bytes::from_static(&[0, 0xff]));
     } else if path.ends_with("/query/recent-messages") {
         r#"{"chatId":42,"messages":[]}"#
+    } else if path.ends_with("/reply") {
+        let metadata = if request
+            .header(&header::CONTENT_TYPE)
+            .is_some_and(|value| value.starts_with("multipart/"))
+        {
+            multipart(request)[0].json()
+        } else {
+            request.json()
+        };
+        return Reply::json(
+            202,
+            serde_json::json!({
+                "success": true, "delivery": "queued", "requestId": "reply-123",
+                "room": metadata["room"], "type": metadata["type"],
+            })
+            .to_string(),
+        );
     } else {
-        ACCEPTED
+        r#"{"status":"ready"}"#
     };
     Reply::json(200, body)
 }

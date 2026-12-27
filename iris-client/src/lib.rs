@@ -7,6 +7,7 @@ mod json;
 mod media;
 mod mime;
 mod multipart;
+mod receipt;
 mod redact;
 mod reply;
 mod request_target;
@@ -25,7 +26,8 @@ pub use endpoint::{BaseEndpoint, parse_base_endpoint};
 pub use error::{
     AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, TransportError, chain_text,
+    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, ReplyConflict, TransportError,
+    chain_text,
 };
 pub use hmac::{
     EMPTY_BODY_SHA256_HEX, HEADER_IRIS_BODY_SHA256, HEADER_IRIS_MESSAGE_ID, HEADER_IRIS_NONCE,
@@ -33,6 +35,7 @@ pub use hmac::{
     SIGNATURE_VERSION_V3,
 };
 pub use mime::MediaContentType;
+pub use receipt::{ClientRequestId, ReplyReceipt, RequestId};
 pub use redact::{redact, redact_cow};
 pub use reply::{
     REPLY_ADMISSION_RETENTION, REPLY_AUTOMATIC_REPLAY_HORIZON,
@@ -45,7 +48,7 @@ pub use transport::{DialGuard, GuardError, GuardFuture};
 pub use types::{
     EVENT_TYPE_MEMBER_NICKNAME_UPDATED, FileOptions, ImageOptions, MediaChunkRequest,
     MediaChunkRequestBuilder, MediaChunkResponse, MediaKind, MemberInfo, MemberListResponse,
-    MemberNicknameUpdatedEvent, MemberStats, MentionUserId, NicknameHistoryEntry,
+    MemberNicknameUpdatedEvent, MemberStats, MentionUserId, MessageCursor, NicknameHistoryEntry,
     NicknameHistorySearchMatch, NicknameHistorySearchResponse, PeriodRange,
     QueryMemberStatsRequest, QueryRecentMessagesRequest, RecentMessage, RecentMessagesResponse,
     ReplyAcceptedResponse, ReplyFile, ReplyMention, ReplyMeta, ReplyPayload, ReplyState,

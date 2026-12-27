@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use serde_json::json;
 
-use super::support::{ACCEPTED, Recorded, Reply, Server, constant, multipart, serve_protected};
+use super::support::{Recorded, Reply, Server, multipart, serve_protected, success_for};
 use crate::error::{ErrorKind, chain_text};
 use crate::hmac::sha256_hex;
 use crate::mime::MediaContentType;
@@ -16,13 +16,14 @@ use crate::types::{
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 async fn accepting() -> Server {
-    constant(|| Reply::json(200, ACCEPTED)).await
+    serve_protected(|turn| ready(success_for(&turn.request))).await
 }
 
 fn meta(id: Option<&str>, thread: Option<&str>) -> ReplyMeta {
     let mut meta = ReplyMeta::new();
     if let Some(id) = id {
-        meta = meta.with_client_request_id(id);
+        meta =
+            meta.with_client_request_id(crate::ClientRequestId::new(id).expect("valid client id"));
     }
     if let Some(thread) = thread {
         meta = meta.with_thread_id(thread);
@@ -419,7 +420,7 @@ async fn multiple_images_keep_order_and_thread() {
 #[tokio::test]
 async fn file_reply_follows_the_iris_multipart_contract() {
     let server = serve_protected(|_| {
-        ready(Reply::json(200, r#"{"success":true,"delivery":"queued","requestId":"file-1","room":"room-a","type":"file"}"#))
+        ready(Reply::json(202, r#"{"success":true,"delivery":"queued","requestId":"file-1","room":"room-a","type":"file"}"#))
     })
     .await;
     let file = ReplyFile::new(
@@ -437,7 +438,7 @@ async fn file_reply_follows_the_iris_multipart_contract() {
         )
         .await
         .expect("accepted");
-    assert_eq!(accepted.kind, "file");
+    assert_eq!(accepted.request_id().as_str(), "file-1");
     let request = last(&server);
     assert_known_length(&request);
     let parts = multipart(&request);
