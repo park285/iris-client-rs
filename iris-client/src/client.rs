@@ -295,7 +295,7 @@ pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
     ))
 }
 
-fn safe_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Error> {
+pub fn safe_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Error> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(Error::invalid_input(format!(
@@ -359,9 +359,12 @@ impl Client {
 }
 
 impl Client {
-    pub async fn get_reply_status(&self, request_id: &str) -> Result<ReplyStatusSnapshot, Error> {
+    pub async fn get_reply_status(
+        &self,
+        request_id: impl AsRef<str>,
+    ) -> Result<ReplyStatusSnapshot, Error> {
         self.inner.check_open()?;
-        let segment = safe_path_segment("request ID", request_id)
+        let segment = safe_path_segment("request ID", request_id.as_ref())
             .map_err(|error| error.context("get reply status"))?;
         let path = [PATH_REPLY_STATUS, "/", segment].concat();
         let snapshot: ReplyStatusSnapshot = self.inner.get(&path).await?;
@@ -386,6 +389,7 @@ impl Client {
         self.inner
             .request_typed(&call)
             .await
+            .map(|(_, value)| value)
             .map_err(|error| error.context("query member stats"))
     }
 
@@ -399,12 +403,14 @@ impl Client {
             + request
                 .chat_log_ids
                 .iter()
+                .flatten()
                 .map(|id| id.len() + 3)
                 .sum::<usize>();
         let call = Call::json(PATH_QUERY_RECENT_MESSAGES, request, true, capacity)?;
         self.inner
             .request_typed(&call)
             .await
+            .map(|(_, value)| value)
             .map_err(|error| error.context("query recent messages"))
     }
 

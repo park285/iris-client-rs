@@ -57,6 +57,7 @@ fn every_error_kind_keeps_its_exact_flags() {
         ),
         (Error::from(ErrorKind::ResponseDrainTimeout), Flags::EMPTY),
         (Error::from(ErrorKind::UnexpectedResponseBytes), blocked),
+        (Error::from(ErrorKind::InvalidReplyReceipt("type")), blocked),
         (
             Error::from(ErrorKind::ReplyStatusIdentityMismatch),
             permanent,
@@ -374,56 +375,44 @@ fn http_constructor_enforces_redaction_at_creation() {
 
 #[test]
 fn client_request_id_conflict_predicates() {
+    use super::ReplyConflict;
     let cases = [
         (
-            http(409, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)).context("publish reply"),
-            true,
-            true,
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED),
+            ReplyConflict::FailedBeforeHandoff,
         ),
         (
-            http(
-                409,
-                Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH),
-            ),
-            false,
-            true,
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH),
+            ReplyConflict::PayloadMismatch,
         ),
         (
-            http(409, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN)),
-            false,
-            true,
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN),
+            ReplyConflict::OutcomeUnknown,
         ),
         (
-            http(409, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS)),
-            false,
-            true,
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS),
+            ReplyConflict::AlreadyExists,
         ),
-        (http(409, None), false, false),
-        (http(409, Some("SOMETHING_ELSE")), false, false),
-        (
-            http(400, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)),
-            false,
-            false,
-        ),
-        (
-            http(500, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)),
-            false,
-            false,
-        ),
-        (Error::message("network unavailable"), false, false),
+        (None, ReplyConflict::Unknown),
+        (Some("SOMETHING_ELSE"), ReplyConflict::Unknown),
     ];
-    for (error, pre_handoff, unrecoverable) in cases {
+    for (code, expected) in cases {
+        let error = http(409, code).context("publish reply");
+        assert_eq!(error.reply_conflict(), Some(expected));
         assert_eq!(
-            error.is_pre_handoff_client_request_id_conflict(),
-            pre_handoff,
-            "{error}"
-        );
-        assert_eq!(
-            error.is_unrecoverable_client_request_id_conflict(),
-            unrecoverable,
-            "{error}"
+            error.is_reissuable_reply(),
+            expected == ReplyConflict::FailedBeforeHandoff
         );
     }
+    for status in [400, 500] {
+        let error = http(status, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED));
+        assert_eq!(error.reply_conflict(), None);
+        assert!(!error.is_reissuable_reply());
+    }
+    assert_eq!(Error::message("network unavailable").reply_conflict(), None);
+    let cause = || http(409, Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED));
+    assert!(!Error::not_sent("epoch", Some(cause())).is_reissuable_reply());
+    assert!(!transport(true, Some(cause())).is_reissuable_reply());
 }
 
 #[test]

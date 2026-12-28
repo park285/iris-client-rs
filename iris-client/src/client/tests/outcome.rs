@@ -9,18 +9,19 @@ use crate::error::{
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, chain_text,
 };
-use crate::types::{
-    FileOptions, ImageOptions, ReplyAcceptedResponse, ReplyFile, ReplyMeta, TextOptions,
-};
+use crate::types::{FileOptions, ImageOptions, ReplyFile, ReplyMeta, TextOptions};
+use crate::{ReplyConflict, ReplyReceipt};
 
 const CLIENT_REQUEST_ID: &str = "chatbotrs:log-42:reply-v1";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\npayload";
 
 fn keyed() -> TextOptions {
-    TextOptions::new().with_client_request_id(CLIENT_REQUEST_ID)
+    TextOptions::new().with_client_request_id(
+        crate::ClientRequestId::new(CLIENT_REQUEST_ID).expect("valid client id"),
+    )
 }
 
-async fn send(server: &Server, options: &TextOptions) -> Result<ReplyAcceptedResponse, Error> {
+async fn send(server: &Server, options: &TextOptions) -> Result<ReplyReceipt, Error> {
     server
         .client()
         .send_message("room-a", "hello", options)
@@ -32,7 +33,7 @@ async fn first_attempt_aborts() -> Server {
         if turn.attempt == 1 {
             Reply::Abort
         } else {
-            Reply::json(200, ACCEPTED)
+            Reply::json(202, ACCEPTED)
         }
     })
     .await
@@ -98,7 +99,9 @@ async fn file_replies_are_sent_once() {
         .send_file(
             "room-a",
             &file,
-            &FileOptions::new().with_client_request_id(CLIENT_REQUEST_ID),
+            &FileOptions::new().with_client_request_id(
+                crate::ClientRequestId::new(CLIENT_REQUEST_ID).expect("valid client id"),
+            ),
         )
         .await
         .expect_err("aborted");
@@ -156,6 +159,7 @@ async fn error_responses_carry_operation_context() {
 struct ReplyConflicts<'a> {
     status: u16,
     previous_failed: &'a str,
+    room_not_joined: serde_json::Value,
     outcome_unknown: &'a str,
     payload_mismatch: &'a str,
 }
@@ -197,7 +201,100 @@ async fn admission_conflicts_keep_their_code() {
         assert_eq!(error.http_error_code(), Some(code));
         assert!(!error.is_transport(), "{error}");
         assert_eq!(error.http_error().map(HttpError::status), Some(409));
-        assert_eq!(error.is_pre_handoff_client_request_id_conflict(), reissue);
+        assert_eq!(error.is_reissuable_reply(), reissue);
         assert_eq!(server.attempts(), 1);
     }
+    let body = contract.room_not_joined.to_string();
+    let server = super::support::constant(move || Reply::json(409, body.clone())).await;
+    let error = send(&server, &keyed()).await.unwrap_err();
+    assert_eq!(error.reply_conflict(), Some(ReplyConflict::RoomNotJoined));
+    assert!(!error.is_reissuable_reply());
+    assert_eq!(
+        error
+            .http_error()
+            .unwrap()
+            .failed_request_id()
+            .unwrap()
+            .as_str(),
+        "reply-123"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecognized_failure_or_malformed_identity_does_not_permit_reissue() {
+    for field in [
+        r#""reason":"future_failure""#,
+        r#""reason":null"#,
+        r#""reason":7"#,
+        r#""reason":"room_not_joined","reason":"""#,
+        r#""requestId":"../other""#,
+    ] {
+        let body = format!(r#"{{"code":"CLIENT_REQUEST_ID_FAILED",{field}}}"#);
+        let server = super::support::constant(move || Reply::json(409, body.clone())).await;
+        let error = send(&server, &keyed()).await.unwrap_err();
+        assert!(!error.is_reissuable_reply(), "{field}");
+        assert_eq!(error.reply_conflict(), Some(ReplyConflict::Unknown));
+    }
+}
+
+#[tokio::test]
+async fn malformed_admissions_never_authorize_a_new_send() {
+    let server = super::support::constant(|| Reply::json(202, "{")).await;
+    let malformed = send(&server, &keyed()).await.unwrap_err();
+    assert!(malformed.is_invalid_reply_receipt());
+    assert!(!malformed.is_not_sent() && !malformed.is_reissuable_reply());
+    let accepted: serde_json::Value = serde_json::from_str(ACCEPTED).unwrap();
+    for (status, field, value) in [
+        (200, "success", serde_json::json!(true)),
+        (201, "success", serde_json::json!(true)),
+        (202, "success", serde_json::json!(false)),
+        (202, "delivery", serde_json::json!("handoff_completed")),
+        (202, "delivery", serde_json::json!(" Queued ")),
+        (202, "requestId", serde_json::json!("")),
+        (202, "requestId", serde_json::json!(" reply-123 ")),
+        (202, "requestId", serde_json::json!("a/b")),
+        (202, "requestId", serde_json::json!("..")),
+        (202, "requestId", serde_json::json!("x".repeat(161))),
+        (202, "room", serde_json::json!("another-room")),
+        (202, "type", serde_json::json!("image")),
+    ] {
+        let mut bad = accepted.clone();
+        bad[field] = value;
+        let server = super::support::constant(move || Reply::json(status, bad.to_string())).await;
+        let error = send(&server, &keyed()).await.unwrap_err();
+        assert!(error.is_invalid_reply_receipt(), "{field}: {error}");
+        assert!(!error.is_not_sent() && !error.is_reissuable_reply() && !error.is_permanent());
+        assert_eq!(server.attempts(), 1);
+    }
+    for field in ["room", "type", "success", "delivery", "requestId"] {
+        let mut bad = accepted.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        let server = super::support::constant(move || Reply::json(202, bad.to_string())).await;
+        let error = send(&server, &keyed()).await.unwrap_err();
+        assert!(error.is_invalid_reply_receipt(), "{field}: {error}");
+        assert!(!error.is_not_sent() && !error.is_reissuable_reply());
+    }
+}
+
+#[tokio::test]
+async fn duplicate_receipt_is_still_only_admission_and_uses_the_original_status_id() {
+    let server = serve_protected(|turn| async move {
+        if turn.attempt == 1 {
+            let mut body: serde_json::Value = serde_json::from_str(ACCEPTED).unwrap();
+            body["duplicate"] = true.into();
+            Reply::json(202, body.to_string())
+        } else {
+            assert_eq!(turn.request.target, "/reply-status/reply-123");
+            Reply::json(200, r#"{"requestId":"reply-123","state":"preparing"}"#)
+        }
+    })
+    .await;
+    let client = server.client();
+    let receipt = client
+        .send_message("room-a", "hello", &keyed())
+        .await
+        .unwrap();
+    assert!(receipt.duplicate());
+    let status = client.get_reply_status(receipt.request_id()).await.unwrap();
+    assert_eq!(status.state, crate::ReplyState::Preparing);
 }

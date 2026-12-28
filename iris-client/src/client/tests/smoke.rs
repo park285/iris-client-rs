@@ -4,14 +4,15 @@ use crate::types::TextOptions;
 
 #[tokio::test]
 async fn send_message_posts_signed_text_reply() {
-    let server = replying(200, ACCEPTED).await;
+    let server = replying(202, ACCEPTED).await;
     let client = server.client();
     let options = TextOptions::new().with_thread_id("12345");
     let accepted = client
         .send_message("room-a", "hello", &options)
         .await
         .expect("accepted");
-    assert_eq!(accepted.request_id, "reply-123");
+    assert_eq!(accepted.request_id().as_str(), "reply-123");
+    assert!(!accepted.duplicate());
     assert_eq!(server.discoveries(), 1);
     let protected = server.protected();
     assert_eq!(protected.len(), 1);

@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub use self::http::{
     AUTH_EPOCH_MISMATCH_CODE, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, TransportError,
+    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, ReplyConflict, TransportError,
 };
 pub use crate::redact::redacted_url;
 
@@ -91,6 +91,8 @@ pub enum ErrorKind {
     ResponseDrainTimeout,
     #[error("iris: unexpected bytes after JSON response")]
     UnexpectedResponseBytes,
+    #[error("iris: reply admission outcome unknown: invalid {0}")]
+    InvalidReplyReceipt(&'static str),
     #[error("reply status response identifies a different request")]
     ReplyStatusIdentityMismatch,
     #[error("{0}")]
@@ -153,9 +155,10 @@ impl ErrorKind {
             }
             Self::DeadlineExceeded => Flags::DEADLINE_EXCEEDED,
             Self::Http1ProbeOnly => Flags::HTTP1_PROBE_ONLY.union(Flags::BLOCKS_RETRY),
-            Self::MissingH3CaCertFile | Self::DuplicateQueryKey | Self::UnexpectedResponseBytes => {
-                Flags::BLOCKS_RETRY
-            }
+            Self::MissingH3CaCertFile
+            | Self::DuplicateQueryKey
+            | Self::UnexpectedResponseBytes
+            | Self::InvalidReplyReceipt(_) => Flags::BLOCKS_RETRY,
             Self::ResponseTooLarge { .. } => Flags::RESPONSE_TOO_LARGE.union(Flags::BLOCKS_RETRY),
             Self::ReplyStatusIdentityMismatch | Self::Permanent => {
                 Flags::PERMANENT.union(Flags::BLOCKS_RETRY)
@@ -380,27 +383,31 @@ impl Error {
         self.http_error().and_then(HttpError::code)
     }
 
-    pub fn client_request_id_conflict_code(&self) -> Option<&str> {
-        let error = self.http_error()?;
-        if error.status() != 409 {
-            return None;
+    pub fn reply_conflict(&self) -> Option<ReplyConflict> {
+        match self.kind() {
+            ErrorKind::Http(error) => error.reply_conflict(),
+            _ => None,
         }
-        [
-            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH,
-            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED,
-            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-            HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
-        ]
-        .into_iter()
-        .find(|code| error.code() == Some(*code))
     }
 
-    pub fn is_pre_handoff_client_request_id_conflict(&self) -> bool {
-        self.client_request_id_conflict_code() == Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
+    pub fn is_reissuable_reply(&self) -> bool {
+        self.reply_conflict()
+            .is_some_and(ReplyConflict::is_reissuable)
     }
 
-    pub fn is_unrecoverable_client_request_id_conflict(&self) -> bool {
-        self.client_request_id_conflict_code().is_some()
+    pub fn is_invalid_reply_receipt(&self) -> bool {
+        matches!(self.kind(), ErrorKind::InvalidReplyReceipt(_))
+            || self.transport_error().is_some_and(|transport| {
+                transport.url() == crate::PATH_REPLY
+                    && matches!(
+                        transport.cause().map(Self::kind),
+                        Some(
+                            ErrorKind::Json(_)
+                                | ErrorKind::UnexpectedResponseBytes
+                                | ErrorKind::ResponseTooLarge { .. }
+                        )
+                    )
+            })
     }
 }
 

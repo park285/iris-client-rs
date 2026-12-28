@@ -3,6 +3,24 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::redact::{redact, redact_cow, redacted_url};
+use crate::{REPLY_FAILURE_REASON_ROOM_NOT_JOINED, RequestId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
+pub enum ReplyConflict {
+    PayloadMismatch,
+    FailedBeforeHandoff,
+    RoomNotJoined,
+    OutcomeUnknown,
+    AlreadyExists,
+    Unknown,
+}
+
+impl ReplyConflict {
+    pub const fn is_reissuable(self) -> bool {
+        matches!(self, Self::FailedBeforeHandoff)
+    }
+}
 
 pub const HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH: &str =
     "CLIENT_REQUEST_ID_PAYLOAD_MISMATCH";
@@ -35,6 +53,8 @@ pub struct HttpError {
     body: String,
     code: Option<String>,
     message: Option<String>,
+    reply_conflict: Option<ReplyConflict>,
+    failed_request_id: Option<RequestId>,
 }
 
 impl HttpError {
@@ -46,6 +66,8 @@ impl HttpError {
             body: redact(body),
             code: None,
             message: None,
+            reply_conflict: None,
+            failed_request_id: None,
         }
     }
 
@@ -70,7 +92,46 @@ impl HttpError {
     #[must_use]
     pub fn with_code(mut self, code: Option<String>) -> Self {
         self.code = code;
+        self.reply_conflict = None;
+        self.failed_request_id = None;
         self
+    }
+
+    pub(crate) fn with_reply_failure(
+        mut self,
+        reason: Option<&str>,
+        id: Option<RequestId>,
+    ) -> Self {
+        self.reply_conflict = Some(match reason {
+            None => ReplyConflict::FailedBeforeHandoff,
+            Some(REPLY_FAILURE_REASON_ROOM_NOT_JOINED) => ReplyConflict::RoomNotJoined,
+            Some(_) => ReplyConflict::Unknown,
+        });
+        self.failed_request_id = id;
+        self
+    }
+
+    pub fn reply_conflict(&self) -> Option<ReplyConflict> {
+        if self.status != 409 {
+            return None;
+        }
+        Some(match self.code() {
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH) => {
+                ReplyConflict::PayloadMismatch
+            }
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED) => self
+                .reply_conflict
+                .unwrap_or(ReplyConflict::FailedBeforeHandoff),
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN) => {
+                ReplyConflict::OutcomeUnknown
+            }
+            Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS) => ReplyConflict::AlreadyExists,
+            _ => ReplyConflict::Unknown,
+        })
+    }
+
+    pub const fn failed_request_id(&self) -> Option<&RequestId> {
+        self.failed_request_id.as_ref()
     }
 
     #[must_use]

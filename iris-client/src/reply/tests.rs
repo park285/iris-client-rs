@@ -122,11 +122,8 @@ fn reply_status_classification_is_exact() {
         classify_reply_status(&ReplyState::Queued),
         ReplyStatusClass::Pending
     );
-    assert_eq!(
-        classify_reply_status(&ReplyState::InFlight),
-        ReplyStatusClass::Pending
-    );
     for state in ["queued", "preparing", "prepared", "sending"] {
+        assert!(ReplyState::from(state).is_pending());
         assert_eq!(
             classify_reply_status(&ReplyState::from(state)),
             ReplyStatusClass::Pending,
@@ -141,9 +138,13 @@ fn reply_status_classification_is_exact() {
         classify_reply_status(&ReplyState::from("failed")),
         ReplyStatusClass::Failed
     );
-    assert_eq!(ReplyStatusClass::Unknown.as_str(), "outcome_unknown");
+    assert_eq!(
+        classify_reply_status(&ReplyState::OutcomeUnknown),
+        ReplyStatusClass::OutcomeUnknown,
+    );
+    assert!(!ReplyState::OutcomeUnknown.is_pending());
+    assert_eq!(ReplyStatusClass::OutcomeUnknown.as_str(), "outcome_unknown");
     for state in [
-        "outcome_unknown",
         "",
         "future_state",
         "HANDOFF_COMPLETED",
@@ -171,6 +172,10 @@ fn room_not_joined_requires_failed_state_and_exact_reason() {
         ..ReplyStatusSnapshot::default()
     };
     assert!(!reply_status_room_not_joined(&snapshot("failed", None)));
+    assert!(snapshot("failed", None).is_reissuable());
+    assert!(!snapshot("failed", Some("room_not_joined")).is_reissuable());
+    assert!(!snapshot("failed", Some("future_reason")).is_reissuable());
+    assert!(!snapshot("outcome_unknown", None).is_reissuable());
     assert!(reply_status_room_not_joined(&snapshot(
         "failed",
         Some("room_not_joined")
@@ -346,7 +351,7 @@ async fn check_reply_trace(trace: [(u16, &str); 3]) {
     let result = send_with_reissue(
         BASE,
         reissued_client_request_id,
-        Error::is_pre_handoff_client_request_id_conflict,
+        Error::is_reissuable_reply,
         |id, generation| {
             let (status, code) = trace[seen.len()];
             seen.push((id, generation));

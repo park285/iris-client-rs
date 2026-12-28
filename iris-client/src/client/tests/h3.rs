@@ -78,7 +78,9 @@ async fn a_guard_past_the_deadline_classifies_ping_and_reply_errors() {
         ping.is_transport() && !ping.is_not_sent() && ping.is_deadline_exceeded(),
         "{ping}"
     );
-    let options = TextOptions::new().with_client_request_id("chatbotrs:log-43:reply-v1");
+    let options = TextOptions::new().with_client_request_id(
+        crate::ClientRequestId::new("chatbotrs:log-43:reply-v1").expect("valid client id"),
+    );
     let reply = client
         .send_message("room-a", "hello", &options)
         .await
@@ -270,7 +272,9 @@ fn rotating_h3(turn: &Turn) -> Reply {
 #[tokio::test]
 async fn epoch_refresh_resigns_over_h3() {
     let server = serve_h3(|turn| ready(rotating_h3(&turn)));
-    let options = TextOptions::new().with_client_request_id("h3-epoch-id");
+    let options = TextOptions::new().with_client_request_id(
+        crate::ClientRequestId::new("h3-epoch-id").expect("valid client id"),
+    );
     server
         .client()
         .send_message("room-a", "hello", &options)
@@ -298,7 +302,9 @@ async fn full_image_batch_replays_the_signed_body_over_h3() {
         .send_multiple_images(
             "room-a",
             &images,
-            &ReplyMeta::new().with_client_request_id("h3-images-id"),
+            &ReplyMeta::new().with_client_request_id(
+                crate::ClientRequestId::new("h3-images-id").expect("valid client id"),
+            ),
         )
         .await
         .expect("accepted");
@@ -339,7 +345,9 @@ async fn guard_denial_is_not_sent_and_not_retried() {
         .h3_dial_guard(guard.clone())
         .build()
         .expect("client");
-    let options = TextOptions::new().with_client_request_id("chatbotrs:log-42:reply-v1");
+    let options = TextOptions::new().with_client_request_id(
+        crate::ClientRequestId::new("chatbotrs:log-42:reply-v1").expect("valid client id"),
+    );
     let error = client
         .send_message("room-a", "hello", &options)
         .await
@@ -496,7 +504,9 @@ async fn a_reply_after_close_is_closed_and_not_retryable() {
         })
     });
     let client = server.client();
-    let options = TextOptions::new().with_client_request_id("closed-client-reply");
+    let options = TextOptions::new().with_client_request_id(
+        crate::ClientRequestId::new("closed-client-reply").expect("valid client id"),
+    );
     client
         .send_message("room-a", "hello", &options)
         .await

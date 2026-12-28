@@ -9,6 +9,7 @@ use crate::error::Error;
 use crate::hmac::sha256_hex_into;
 use crate::json::nullable;
 use crate::mime::MediaContentType;
+use crate::receipt::ClientRequestId;
 
 pub const MAX_SINGLE_FILE_BYTES: usize = 30 * 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
@@ -231,7 +232,7 @@ impl fmt::Debug for ReplyFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReplyMeta {
-    pub client_request_id: Option<String>,
+    pub client_request_id: Option<ClientRequestId>,
     pub thread_id: Option<String>,
 }
 
@@ -244,8 +245,8 @@ impl ReplyMeta {
     }
 
     #[must_use]
-    pub fn with_client_request_id(mut self, id: impl Into<String>) -> Self {
-        self.client_request_id = Some(id.into());
+    pub fn with_client_request_id(mut self, id: ClientRequestId) -> Self {
+        self.client_request_id = Some(id);
         self
     }
 
@@ -278,8 +279,8 @@ impl TextOptions {
     }
 
     #[must_use]
-    pub fn with_client_request_id(mut self, id: impl Into<String>) -> Self {
-        self.meta.client_request_id = Some(id.into());
+    pub fn with_client_request_id(mut self, id: ClientRequestId) -> Self {
+        self.meta.client_request_id = Some(id);
         self
     }
 
@@ -318,8 +319,8 @@ impl ImageOptions {
     }
 
     #[must_use]
-    pub fn with_client_request_id(mut self, id: impl Into<String>) -> Self {
-        self.meta.client_request_id = Some(id.into());
+    pub fn with_client_request_id(mut self, id: ClientRequestId) -> Self {
+        self.meta.client_request_id = Some(id);
         self
     }
 
@@ -356,8 +357,8 @@ impl FileOptions {
     }
 
     #[must_use]
-    pub fn with_client_request_id(mut self, id: impl Into<String>) -> Self {
-        self.meta.client_request_id = Some(id.into());
+    pub fn with_client_request_id(mut self, id: ClientRequestId) -> Self {
+        self.meta.client_request_id = Some(id);
         self
     }
 
@@ -435,9 +436,12 @@ impl<'a> ReplyPayload<'a> {
 #[non_exhaustive]
 pub enum ReplyState {
     Queued,
-    InFlight,
+    Preparing,
+    Prepared,
+    Sending,
     HandoffCompleted,
     Failed,
+    OutcomeUnknown,
     Unknown(String),
 }
 
@@ -451,17 +455,30 @@ impl ReplyState {
     fn known(value: &str) -> Option<Self> {
         match value {
             "queued" => Some(Self::Queued),
-            "preparing" | "prepared" | "sending" => Some(Self::InFlight),
+            "preparing" => Some(Self::Preparing),
+            "prepared" => Some(Self::Prepared),
+            "sending" => Some(Self::Sending),
+            "outcome_unknown" => Some(Self::OutcomeUnknown),
             "handoff_completed" => Some(Self::HandoffCompleted),
             "failed" => Some(Self::Failed),
             _ => None,
         }
     }
 
+    pub const fn is_pending(&self) -> bool {
+        matches!(
+            crate::classify_reply_status(self),
+            crate::ReplyStatusClass::Pending
+        )
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             Self::Queued => "queued",
-            Self::InFlight => "sending",
+            Self::Preparing => "preparing",
+            Self::Prepared => "prepared",
+            Self::Sending => "sending",
+            Self::OutcomeUnknown => "outcome_unknown",
             Self::HandoffCompleted => "handoff_completed",
             Self::Failed => "failed",
             Self::Unknown(value) => value,
@@ -635,4 +652,10 @@ pub struct ReplyStatusSnapshot {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl ReplyStatusSnapshot {
+    pub fn is_reissuable(&self) -> bool {
+        self.state == ReplyState::Failed && self.reason.is_none()
+    }
 }

@@ -11,7 +11,8 @@ const LIMIT: usize = 16 << 20;
 const STATUS: &str = r#"{"requestId":"r1","state":"queued","updatedAtEpochMs":1}"#;
 
 fn keyed() -> TextOptions {
-    TextOptions::new().with_client_request_id("limit-test")
+    TextOptions::new()
+        .with_client_request_id(crate::ClientRequestId::new("limit-test").expect("valid client id"))
 }
 
 async fn status_of(server: &Server) -> Result<(), Error> {
@@ -175,7 +176,7 @@ async fn unexpected_response_bytes_is_not_retryable_for_idempotent_calls() {
             .is_some_and(TransportError::idempotent)
     );
     let post =
-        serve_protected(|_| async { Reply::json(200, format!("{ACCEPTED} trailing")) }).await;
+        serve_protected(|_| async { Reply::json(202, format!("{ACCEPTED} trailing")) }).await;
     let error = reply_of(&post).await.expect_err("trailing post bytes");
     assert!(
         has_transport_cause(&error, &ErrorKind::UnexpectedResponseBytes)
@@ -214,8 +215,8 @@ async fn stalled_trailer_drain_is_time_bounded() {
 
 #[tokio::test]
 async fn reply_decode_failures_are_transport_errors() {
-    let partial = serve_protected(|_| async { Reply::json(200, r#"{"requestId":"#) }).await;
-    let failing = serve_protected(|_| async { Reply::json(200, ACCEPTED).failing() }).await;
+    let partial = serve_protected(|_| async { Reply::json(202, r#"{"requestId":"#) }).await;
+    let failing = serve_protected(|_| async { Reply::json(202, ACCEPTED).failing() }).await;
     for server in [partial, failing] {
         let error = server
             .client()
