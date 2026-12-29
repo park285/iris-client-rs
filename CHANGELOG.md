@@ -4,6 +4,7 @@
 
 - **호환성 변경:** 발송 시 `ClientRequestId`를 사용하며 `send_*`는 방·종류와 202 접수를 확인한 `ReplyReceipt`를 반환합니다. `Error::reply_conflict()`로 충돌을 구분하며 방 미참여나 알 수 없는 사유에는 새 ID를 발급하지 않습니다.
 - 답장 상태는 `Preparing`, `Prepared`, `Sending`, `OutcomeUnknown`을 구분합니다. 조회 커서는 `MessageCursor`로 한 방향만 지정합니다. 빈 ID 목록과 빈 스레드 조건이 생략되지 않습니다.
+- `iris-shared-h3` 0.4.0을 서버 기능 없이 사용합니다. 요청 본문을 보내다 취소하면 HTTP/3 스트림을 재설정하므로 Iris가 잘린 본문을 끝난 요청으로 받지 않습니다. 공개 API와 인증서 검증 방식은 그대로입니다. 한 프로그램에서 `iris-shared-h3`를 직접 쓴다면 같은 0.4 버전으로 맞추세요.
 
 ## v0.4.0 - 2026-12-26
 
