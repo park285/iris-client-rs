@@ -31,13 +31,10 @@ impl H3Transport {
         let config =
             iris_h3::client_config(&anchors, QuicSettings::STACK).map_err(transport_failure)?;
         let port = base.port().map_or(DEFAULT_PORT, NonZeroU16::get);
-        let options = ClientOptions {
-            host: base.hostname().to_owned(),
-            port,
-            server_name,
-            guard,
-            handshake_timeout: Some(HANDSHAKE_TIMEOUT),
-        };
+        let mut options = ClientOptions::new(base.hostname(), port);
+        options.server_name = server_name;
+        options.guard = guard;
+        options.handshake_timeout = Some(HANDSHAKE_TIMEOUT);
         Ok(Self {
             authority: join_host_port(base.hostname(), port),
             client: Client::new(config, options),
