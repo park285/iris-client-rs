@@ -4,6 +4,9 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [advisories]
 ignore = []
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 
 [licenses]
 allow = [
@@ -18,10 +21,57 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "deny"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "aes", reason = "aws-lc-rs is the only cryptography implementation" },
+    { crate = "cbc", reason = "aws-lc-rs is the only cryptography implementation" },
+    { crate = "hmac", reason = "aws-lc-rs is the only cryptography implementation" },
+    { crate = "native-tls", reason = "aws-lc-rs is the only TLS crypto provider" },
+    { crate = "openssl", reason = "aws-lc-rs is the only TLS crypto provider" },
+    { crate = "openssl-sys", reason = "aws-lc-rs is the only TLS crypto provider" },
+    { crate = "ring", reason = "aws-lc-rs is the only cryptography implementation" },
+    { crate = "sha1", reason = "aws-lc-rs is the only cryptography implementation" },
+    { crate = "sha2", reason = "aws-lc-rs is the only cryptography implementation" },
+]
 skip = [
     { crate = "syn@2.0.119", reason = "x509-parser derives remain on syn 2 while the latest macro stack uses syn 3; remove when those chains converge" },
 ]
+
+[bans.build]
+executables = "deny"
+interpreted = "deny"
+enable-builtin-globs = true
+include-dependencies = true
+include-archives = true
+allow-build-scripts = [
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+    { crate = "cpufeatures" },
+    { crate = "getrandom" },
+    { crate = "httparse" },
+    { crate = "libc" },
+    { crate = "num-traits" },
+    { crate = "oid-registry" },
+    { crate = "proc-macro2" },
+    { crate = "quinn" },
+    { crate = "quinn-udp" },
+    { crate = "quote" },
+    { crate = "rustix" },
+    { crate = "rustls" },
+    { crate = "serde" },
+    { crate = "serde_core" },
+    { crate = "serde_json" },
+    { crate = "thiserror" },
+    { crate = "zmij" },
+]
+bypass = [
+    { crate = "aws-lc-rs", allow-globs = ["scripts/*.sh", "util/process-criterion-csv.rs"] },
+    { crate = "aws-lc-sys", allow-globs = ["aws-lc/crypto/**/*.pl", "aws-lc/crypto/err/err_data_generate.go", "builder/*.bat", "builder/*.sh"] },
+    { crate = "untrusted", allow-globs = ["mk/*"] },
+]
+
+[bans.std-replacements]
 
 [sources]
 unknown-registry = "deny"
