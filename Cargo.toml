@@ -35,6 +35,9 @@ thiserror = "2.0.27"
 tokio = "1.55.1"
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
