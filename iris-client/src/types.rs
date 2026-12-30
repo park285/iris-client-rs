@@ -179,6 +179,7 @@ impl QueryMemberStatsRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub enum MessageCursor {
     #[serde(rename = "afterId")]
     After(i64),

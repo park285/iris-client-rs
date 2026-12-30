@@ -2,9 +2,13 @@
 
 ## 미출시
 
-- **호환성 변경:** 발송 시 `ClientRequestId`를 사용하며 `send_*`는 방·종류와 202 접수를 확인한 `ReplyReceipt`를 반환합니다. `Error::reply_conflict()`로 충돌을 구분하며 방 미참여나 알 수 없는 사유에는 새 ID를 발급하지 않습니다.
-- 답장 상태는 `Preparing`, `Prepared`, `Sending`, `OutcomeUnknown`을 구분합니다. 조회 커서는 `MessageCursor`로 한 방향만 지정합니다. 빈 ID 목록과 빈 스레드 조건이 생략되지 않습니다.
-- `iris-shared-h3` 0.4.1을 서버 기능 없이 사용합니다. 헤더나 본문을 보내다 요청을 취소하면 HTTP/3 스트림을 재설정하므로 Iris가 잘린 요청을 끝난 요청으로 받지 않습니다. 공개 API와 인증서 검증 방식은 그대로입니다. 한 프로그램에서 `iris-shared-h3`를 직접 쓴다면 같은 0.4 버전으로 맞추세요.
+## v0.5.0 - 2026-12-30
+
+- **호환성 변경(발송):** 멱등성 키는 `ClientRequestId`로 받고, `send_*`는 방·종류와 202 접수를 확인한 `ReplyReceipt`를 반환합니다. `get_reply_status`는 `impl AsRef<str>`을 받습니다.
+- **호환성 변경(답장 상태):** `ReplyState::InFlight`를 `Preparing`, `Prepared`, `Sending`으로 나누고 `OutcomeUnknown`을 더했습니다. `ReplyStatusClass`도 결과 불명을 `OutcomeUnknown`으로 분류하며 `Unknown`의 표시값은 `"outcome_unknown"`에서 `"unknown"`으로 바뀝니다. 기존 코드가 컴파일돼도 결과 불명이 `_` 분기로 빠질 수 있으니 확인하세요.
+- **호환성 변경(충돌):** `Error::reply_conflict()`로 충돌을 구분하며 방 미참여나 알 수 없는 사유에는 새 ID를 발급하지 않습니다. `client_request_id_conflict_code`, `is_pre_handoff_client_request_id_conflict`, `is_unrecoverable_client_request_id_conflict`를 지웠습니다. 바꾸는 방법은 README에 있습니다.
+- **호환성 변경(메시지 조회):** `after_id`와 `before_id` 대신 `MessageCursor`로 한 방향만 지정합니다. `chat_log_ids`는 `Option<Vec<String>>`이며 빈 ID 목록과 빈 스레드 조건이 생략되지 않습니다.
+- `iris-shared-h3` 0.4.1을 서버 기능 없이 사용합니다. 헤더나 본문을 보내다 요청을 취소하면 HTTP/3 스트림을 재설정하므로 Iris가 잘린 요청을 끝난 요청으로 받지 않습니다. 인증서 검증 방식은 그대로입니다. `DialGuard`와 웹훅 본문 오류에 이 크레이트의 타입을 쓰므로, 한 프로그램에서 직접 쓴다면 같은 0.4 버전으로 맞추세요.
 
 ## v0.4.0 - 2026-12-26
 
@@ -20,12 +24,3 @@
 
 - `iris-shared-h3` 최소 버전을 0.3.4로 올리고 `cc` 1.15.0·`smallvec` 1.16.7을 반영했습니다.
 - 미디어 청크의 Base64 길이·형식 검증을 마지막 4바이트만 디코딩하는 정규 문자 스캔으로 바꿔 중간 버퍼 복사를 없애고, 모든 ASCII 치환·부분 입력 회귀 시험을 추가했습니다.
-
-## v0.3.5 - 2026-12-15
-
-- 응답 본문과 JSON 처리에 쓰는 `iris-shared-httputil`의 최소 버전을 0.2.2로, `iris-shared-jsonv`의 최소 버전을 0.2.1로 올렸습니다.
-- 인증 갱신 잠금을 얻은 직후와 전송을 시작할 때 절대 기한을 다시 확인합니다. 검사 시점에 기한이 끝난 요청은 보내지 않으며 호출자가 기한 초과와 미발신 상태를 함께 확인할 수 있습니다.
-- 요청 준비와 서명, 인증 epoch 갱신, 전송을 분리했습니다. HTTP/1.1과 HTTP/3이 요청 조립 코드를 공유하고 재서명할 때 원래 본문과 절대 기한을 재사용합니다.
-- 내부 전송 함수의 반환형에 `Send`를 명시했습니다. 여러 비동기 호출을 조합한 소비자에서 전송 구현의 타입 검사 중 발생한 컴파일 오류 `E0275`를 해결했습니다.
-- 일반 응답에서 JSON 문자열 안의 따옴표와 이스케이프를 찾아 첫 값의 끝을 추적합니다. 단일 프레임 응답과 웹훅 이벤트의 재직렬화에서 본문 복사를 줄였습니다. 미디어 응답의 Base64 형식과 길이는 고정 크기 버퍼로 검사합니다.
-- API와 웹훅의 쿼리 인코딩을 통합했습니다. 중복 키 정책은 기존 규칙을 유지합니다. 웹훅의 서명 검증과 중복 검사, 접수 결과 처리를 분리했습니다.
