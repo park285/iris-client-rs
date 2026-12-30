@@ -6,7 +6,7 @@ Iris API와 webhook v3 연동을 위한 Rust SDK 저장소입니다. 크레이�
 
 ```toml
 [dependencies]
-iris-client-rs = "0.4.0"
+iris-client-rs = "0.5.0"
 ```
 
 Rust 1.101.0 이상이 필요합니다. 코드에서는 `iris_client`로 가져다 씁니다.
@@ -34,11 +34,11 @@ use iris_client::Client;
 
 ## 전송과 프로토콜 계약
 
-API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `aws-lc-rs` 하나이며 키 교환은 하이브리드 양자내성 `X25519MLKEM768`을 우선 제안합니다. HTTP/1.1은 loopback `GET /health`·`/ready` 상태 확인 요청에만 씁니다. [전송 계층](iris-client/src/transport.rs)이 두 방식에 호출별 절대 기한을 적용합니다.
+API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `aws-lc-rs` 하나이며 키 교환은 하이브리드 양자내성 `X25519MLKEM768`을 우선 제안합니다. HTTP/1.1은 loopback `GET /health`·`/ready` 상태 확인 요청에만 씁니다. [전송 계층](https://github.com/park285/iris-client-rs/blob/main/iris-client/src/transport.rs)이 두 방식에 호출별 절대 기한을 적용합니다.
 
-[외부 크레이트 테스트](iris-client/tests/request_send.rs)는 방 조회, 답장 상태 조회와 메시지 전송의 `Future`가 `Send`를 충족하는지 확인합니다. 테스트에만 더 낮은 재귀 한도를 적용해 하위 전송 구현의 복잡도가 호출자의 타입 검사에 미치는 영향을 점검합니다.
+[외부 크레이트 테스트](https://github.com/park285/iris-client-rs/blob/main/iris-client/tests/request_send.rs)는 방 조회, 답장 상태 조회와 메시지 전송의 `Future`가 `Send`를 충족하는지 확인합니다. 테스트에만 더 낮은 재귀 한도를 적용해 하위 전송 구현의 복잡도가 호출자의 타입 검사에 미치는 영향을 점검합니다.
 
-[요청 서명](iris-client/testdata/iris_auth_vectors.json), [웹훅 v3 서명](iris-client/testdata/webhook_signature_v3_vectors.json), [웹훅 본문](iris-client/testdata/webhook_payload_vectors.json), [답장 접수 보존 기간](iris-client/testdata/reply_admission_retention.json)을 계약 벡터와 대조합니다. [답장 충돌 응답](iris-client/testdata/reply_conflicts.json)은 로컬 서버에서 받아 오류 코드가 보존되고 인계 전 실패에만 재발급이 허용되는지 확인합니다. 인증 epoch의 동시 갱신과 재발급 횟수는 Rust 테스트와 형식 검증에서 다룹니다. 응답 크기 경계는 Rust 테스트로 확인합니다.
+[요청 서명](https://github.com/park285/iris-client-rs/blob/main/iris-client/testdata/iris_auth_vectors.json), [웹훅 v3 서명](https://github.com/park285/iris-client-rs/blob/main/iris-client/testdata/webhook_signature_v3_vectors.json), [웹훅 본문](https://github.com/park285/iris-client-rs/blob/main/iris-client/testdata/webhook_payload_vectors.json), [답장 접수 보존 기간](https://github.com/park285/iris-client-rs/blob/main/iris-client/testdata/reply_admission_retention.json)을 계약 벡터와 대조합니다. [답장 충돌 응답](https://github.com/park285/iris-client-rs/blob/main/iris-client/testdata/reply_conflicts.json)은 로컬 서버에서 받아 오류 코드가 보존되고 인계 전 실패에만 재발급이 허용되는지 확인합니다. 인증 epoch의 동시 갱신과 재발급 횟수는 Rust 테스트와 형식 검증에서 다룹니다. 응답 크기 경계는 Rust 테스트로 확인합니다.
 
 보호 요청의 인증 epoch가 일치하지 않으면 사용한 값과 현재 캐시가 같은 경우에만 캐시를 비웁니다. 같은 호출에서 한 번까지 원래 본문과 기한으로 다시 서명합니다. 두 번째 불일치도 캐시에서 사용한 값을 지우고 오류를 반환합니다. API 서명은 디코딩한 쿼리 키의 중복을 거부합니다. 웹훅은 중복을 보존하고 인코딩한 키와 값 순으로 정렬합니다.
 
@@ -46,9 +46,9 @@ API 전송은 `quinn`·`h3` 기반 HTTP/3을 사용합니다. TLS 공급자는 `
 
 답장 재발급은 `send_with_reissue(base, derive, is_pre_handoff_conflict, send)`가 맡습니다. 세대 0은 `base.trim()`을 보냅니다. 인계 전 충돌이면 `derive`에 공백을 제거한 원래 ID와 다음 세대를 넘깁니다. 마지막 세대는 `REPLY_REISSUE_MAX_GENERATIONS`입니다. 실패는 `ReissueFailure`의 `Rejected`, `Exhausted`, `Underivable`로 나뉩니다.
 
-## 미출시 API로 옮기기
+## 0.4에서 0.5로 옮기기
 
-`QueryRecentMessagesRequest`는 생략한 `chat_log_ids`(`None`)와 빈 목록(`Some(vec![])`)을 구분합니다. 빈 목록은 0건을 요청하며 `with_thread_id("")`도 빈 문자열 조건을 유지합니다. `after_id`와 `before_id` 대신 `with_cursor(MessageCursor::After(id))` 또는 `MessageCursor::Before(id)`를 씁니다.
+`QueryRecentMessagesRequest`는 생략한 `chat_log_ids`(`None`)와 빈 목록(`Some(vec![])`)을 구분합니다. 빈 목록은 0건을 요청하며 `with_thread_id("")`도 빈 문자열 조건을 유지합니다. `after_id`와 `before_id` 필드와 메서드 대신 `with_cursor(MessageCursor::After(id))` 또는 `MessageCursor::Before(id)`를 씁니다.
 
 ```rust
 use iris_client::{ClientRequestId, TextOptions};
@@ -61,6 +61,18 @@ let status = client.get_reply_status(receipt.request_id()).await?;
 모든 `send_*`의 성공값은 `ReplyReceipt`입니다. `202`, `success=true`, `delivery=queued`, 조회 가능한 `requestId`, 요청한 방과 종류를 확인합니다. 중복 접수도 인계 성공은 아닙니다. `ClientRequestId`는 발신자가 정하는 멱등성 키이고, `RequestId`는 서버가 준 조회 키입니다. 저장할 때 `receipt.into_request_id().into_string()`을 사용합니다. 응답 계약 위반(`is_invalid_reply_receipt()`)은 미접수가 아니라 결과 불명입니다.
 
 `ReplyState::InFlight` 대신 `Preparing`, `Prepared`, `Sending`을 그대로 받습니다. 대기 여부만 필요하면 `is_pending()`을 사용하세요. `OutcomeUnknown`은 서버가 결과를 확인할 수 없다는 뜻이며 `Unknown(String)`은 아직 모르는 상태입니다. 어느 쪽도 새 ID 발급의 근거가 아닙니다.
+
+`ReplyStatusClass`를 쓰는 코드는 컴파일돼도 동작이 달라질 수 있습니다. 0.4는 서버의 `outcome_unknown`과 모르는 상태를 모두 `Unknown`으로 분류하고 `"outcome_unknown"`으로 표시했습니다. 0.5는 `outcome_unknown`만 `OutcomeUnknown`으로 분류하며, 모르는 상태인 `Unknown`은 `"unknown"`으로 표시합니다. 결과 불명을 `ReplyStatusClass::Unknown`이나 `ReplyState::Unknown(_)`으로 처리했다면 `OutcomeUnknown`도 함께 처리하세요.
+
+지운 `Error` 메서드는 다음과 같이 바꿉니다.
+
+| 0.4 | 0.5 |
+|---|---|
+| `is_pre_handoff_client_request_id_conflict()` | `is_reissuable_reply()`. 실패 사유가 붙은 충돌에는 거짓입니다. |
+| `client_request_id_conflict_code()` | `reply_conflict()`가 돌려주는 `ReplyConflict`로 구분합니다. |
+| `is_unrecoverable_client_request_id_conflict()` | `reply_conflict()`의 종류를 직접 확인합니다. 모르는 409에도 `Some(ReplyConflict::Unknown)`을 돌려주므로 `is_some()`으로 대신할 수 없습니다. |
+
+`get_reply_status`는 `impl AsRef<str>`을 받습니다. `&Arc<String>`처럼 자동 역참조에 기대던 인자는 `id.as_str()`로 넘기세요. `DialGuard`를 직접 구현하거나 웹훅 본문에 `iris-shared-h3`의 오류를 넘긴다면 이 크레이트도 0.4로 맞춰야 합니다. 버전이 다르면 `DialGuard` 구현은 컴파일되지 않고, 웹훅 본문의 시간 초과는 408 대신 400으로 응답합니다.
 
 ## 동작 세부 규칙
 
@@ -88,10 +100,10 @@ bash scripts/ci/verify-tools.sh scan
 bash scripts/ci/verify-tools.sh formal --require tla/ClientEpochRefresh --require tla/ClientShutdown --require lean/ReplyReissue
 ```
 
-형식 검증은 [epoch 갱신](verification/tla/ClientEpochRefresh/COVERAGE.md), [종료 경합](verification/tla/ClientShutdown/COVERAGE.md), [답장 재발급](verification/lean/ReplyReissue/COVERAGE.md)을 다룹니다. 각 문서에 가정과 대조 시험을 기록했습니다.
+형식 검증은 [epoch 갱신](https://github.com/park285/iris-client-rs/blob/main/verification/tla/ClientEpochRefresh/COVERAGE.md), [종료 경합](https://github.com/park285/iris-client-rs/blob/main/verification/tla/ClientShutdown/COVERAGE.md), [답장 재발급](https://github.com/park285/iris-client-rs/blob/main/verification/lean/ReplyReissue/COVERAGE.md)을 다룹니다. 각 문서에 가정과 대조 시험을 기록했습니다.
 
 `make rust`는 `cargo fmt` 확인, 기본·전체 기능별 `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`를 실행합니다. `make rust-audit`는 `cargo audit`와 `cargo deny`를 실행합니다. PR과 깨끗한 로컬 pre-push는 안내 문서만 변경된 경우 Rust 작업을 생략합니다. SDK 소스·시험 데이터·공통 설정이 섞인 변경과 전체 실행은 작업공간 전체를 검사합니다.
 
 ## 라이선스
 
-Apache-2.0 ([LICENSE](LICENSE), [iris-client/LICENSE](iris-client/LICENSE)).
+Apache-2.0 ([LICENSE](https://github.com/park285/iris-client-rs/blob/main/LICENSE), [iris-client/LICENSE](https://github.com/park285/iris-client-rs/blob/main/iris-client/LICENSE)).
