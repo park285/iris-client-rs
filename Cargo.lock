@@ -429,9 +429,9 @@ dependencies = [
 
 [[package]]
 name = "iris-shared-h3"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b57a28da1825ed9cae551177cd35112d2ebc6bbf542cf0408be498085fa088dc"
+checksum = "a68f956dd7f2c15acd25bcab296e8ac8db8e0a99ace9565c870273e01f2f5d0d"
 dependencies = [
  "bytes",
  "h3",
