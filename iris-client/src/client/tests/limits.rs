@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::time::{Duration, Instant};
 
 use http::header::{LOCATION, RETRY_AFTER};
@@ -255,12 +256,12 @@ async fn media_read_is_bounded_by_the_requested_chunk_and_rejects_json_success()
         .fetch_media_chunk(&request)
         .await
         .expect_err("too large");
-    assert!(matches!(
+    assert_matches!(
         error.kind(),
         ErrorKind::ResponseTooLarge {
             limit: Some(524_288)
-        }
-    ));
+        },
+    );
     let json = constant(|| Reply::json(200, "{}")).await;
     let error = json
         .client()

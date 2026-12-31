@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::time::Duration;
 
 use super::{
@@ -233,13 +234,13 @@ fn unexpected_response_bytes_blocks_idempotent_transport_retry() {
         ),
     );
     for error in [direct, wrapped] {
-        assert!(matches!(
+        assert_matches!(
             error
                 .transport_error()
                 .and_then(TransportError::cause)
                 .map(Error::kind),
-            Some(ErrorKind::UnexpectedResponseBytes)
-        ));
+            Some(ErrorKind::UnexpectedResponseBytes),
+        );
         assert!(error.is_transport() && !error.is_not_sent(), "{error}");
         assert!(!error.is_retryable(), "{error}");
     }

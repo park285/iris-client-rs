@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::future::ready;
 use std::time::Duration;
 
@@ -63,10 +64,10 @@ fn reissued_ids_append_bounded_generation_suffix() {
 #[test]
 fn reissued_ids_reject_out_of_range_generations() {
     for generation in [0, REPLY_REISSUE_MAX_GENERATIONS + 1] {
-        assert!(matches!(
+        assert_matches!(
             reissued_client_request_id("chatbotrs:abc123", generation),
-            Err(ReissueError::GenerationOutOfRange { .. })
-        ));
+            Err(ReissueError::GenerationOutOfRange { .. }),
+        );
     }
 }
 
@@ -96,23 +97,23 @@ fn client_request_id_alphabet_matches_the_reissue_contract() {
 
 #[test]
 fn reissued_ids_reject_invalid_bases() {
-    assert!(matches!(
+    assert_matches!(
         reissued_client_request_id(" ", 1),
         Err(ReissueError::EmptyBase)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         reissued_client_request_id("chatbotrs:abc123:r1", 2),
-        Err(ReissueError::BaseAlreadyReissued { .. })
-    ));
+        Err(ReissueError::BaseAlreadyReissued { .. }),
+    );
     for base in [
         "a".repeat(158),
         "a".repeat(159),
         "chatbotrs:abc 123".to_owned(),
     ] {
-        assert!(matches!(
+        assert_matches!(
             reissued_client_request_id(&base, 1),
-            Err(ReissueError::InvalidCandidate(_))
-        ));
+            Err(ReissueError::InvalidCandidate(_)),
+        );
     }
 }
 
@@ -280,14 +281,14 @@ async fn a_base_that_cannot_be_reissued_keeps_the_conflict() {
         failure.to_string(),
         "iris: derive reissued clientRequestId generation=1: iris: reply reissue base already carries a reissue suffix: base=\"chatbotrs:abc123:r1\""
     );
-    assert!(matches!(
+    assert_matches!(
         failure,
         ReissueFailure::Underivable {
             generation: 1,
             conflict: CONFLICT,
             error: ReissueError::BaseAlreadyReissued { .. }
-        }
-    ));
+        },
+    );
 }
 
 #[test]

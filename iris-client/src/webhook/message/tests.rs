@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
@@ -225,14 +226,14 @@ fn decode_message_rejects_bodies_outside_iris_contract() {
     ] {
         assert!(decode_message(body.as_bytes()).is_err(), "{body}");
     }
-    assert!(matches!(
+    assert_matches!(
         parse_request(br#"{"messageId":"m-1","text":"hi","userId":"u"}"#),
-        Err(ParseFailure::Invalid)
-    ));
-    assert!(matches!(
+        Err(ParseFailure::Invalid),
+    );
+    assert_matches!(
         parse_request(br#"{"text":"hi","room":"r","userId":"u"}"#),
-        Err(ParseFailure::InvalidMessageId)
-    ));
+        Err(ParseFailure::InvalidMessageId),
+    );
 }
 
 #[test]
@@ -321,7 +322,7 @@ fn validation_counts_characters_before_trimming() {
         },
     ];
     for value in rejected {
-        assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
+        assert_matches!(value.validate(), Err(ParseFailure::Invalid));
     }
 }
 
@@ -349,14 +350,14 @@ fn validation_accepts_padded_values_and_multibyte_attachments() {
     for value in accepted {
         assert_eq!(value.validate().expect("valid request"), "m");
     }
-    assert!(matches!(
+    assert_matches!(
         WebhookRequest {
             text: String::new(),
             ..base
         }
         .validate(),
-        Err(ParseFailure::Invalid)
-    ));
+        Err(ParseFailure::Invalid),
+    );
 }
 
 #[test]
@@ -366,16 +367,16 @@ fn invalid_fields_take_priority_over_a_blank_message_id() {
         br#"{"messageId":" ","text":"hi","room":"r","userId":"u","mentions":[null]}"#,
         br#"{"messageId":"bad id","text":"hi","room":"r","userId":"u"}"#,
     ] {
-        assert!(matches!(parse_request(body), Err(ParseFailure::Invalid)));
+        assert_matches!(parse_request(body), Err(ParseFailure::Invalid));
     }
-    assert!(matches!(
+    assert_matches!(
         parse_request(br#"{"messageId":"bad id","text":1}"#),
-        Err(ParseFailure::Decode(_))
-    ));
-    assert!(matches!(
+        Err(ParseFailure::Decode(_)),
+    );
+    assert_matches!(
         parse_request(br#"{"messageId":" ","text":"hi","room":"r","userId":"u"}"#),
-        Err(ParseFailure::InvalidMessageId)
-    ));
+        Err(ParseFailure::InvalidMessageId),
+    );
 }
 
 #[test]
@@ -384,10 +385,10 @@ fn four_byte_characters_count_once_before_trimming() {
     value.origin = "\u{10ffff}".repeat(64);
     assert_eq!(value.validate().expect("at both limits"), "msg");
     value.origin.push(' ');
-    assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
+    assert_matches!(value.validate(), Err(ParseFailure::Invalid));
     value.origin.clear();
     value.text.push(' ');
-    assert!(matches!(value.validate(), Err(ParseFailure::Invalid)));
+    assert_matches!(value.validate(), Err(ParseFailure::Invalid));
 }
 
 #[test]

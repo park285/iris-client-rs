@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::borrow::Cow;
 
 use super::{redact, redact_cow, redacted_url};
@@ -84,15 +85,16 @@ fn redact_cow_borrows_when_clean_or_already_redacted() {
         "signature=\"\"",
         "mysignature=ok",
     ] {
-        assert!(
-            matches!(redact_cow(clean), Cow::Borrowed(_)),
+        assert_matches!(
+            redact_cow(clean),
+            Cow::Borrowed(_),
             "expected borrowed for {clean:?}"
         );
     }
-    assert!(matches!(
+    assert_matches!(
         redact_cow("Bearer\tsecret-123"),
-        Cow::Owned(ref value) if value == "Bearer\t***"
-    ));
+        Cow::Owned(ref value) if value == "Bearer\t***",
+    );
 }
 
 #[test]
