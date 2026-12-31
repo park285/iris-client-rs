@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::future::ready;
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -208,10 +209,7 @@ async fn status_ids_allow_short_segments_but_refuse_ambiguous_paths_before_dispa
         &"a".repeat(161),
     ] {
         let error = client.get_reply_status(id).await.expect_err("invalid path");
-        assert!(
-            matches!(error.kind(), ErrorKind::InvalidInput(_)),
-            "{id:?}: {error}"
-        );
+        assert_matches!(error.kind(), ErrorKind::InvalidInput(_), "{id:?}: {error}");
     }
     assert_eq!((server.discoveries(), server.attempts()), (0, 0));
     let status = client.get_reply_status("  a  ").await.expect("status");

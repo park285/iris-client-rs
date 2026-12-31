@@ -3,13 +3,12 @@ use std::io::Write as _;
 use bytes::Bytes;
 
 use super::{
-    Envelope, MAX_METADATA_BYTES, MAX_MULTIPART_BODY_BYTES, MAX_SINGLE_FILE_BYTES,
-    MAX_SINGLE_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, Metadata, file_envelope, image_envelope,
-    validate_images,
+    Envelope, MAX_METADATA_BYTES, MAX_MULTIPART_BODY_BYTES, MAX_SINGLE_IMAGE_BYTES,
+    MAX_TOTAL_IMAGE_BYTES, Metadata, file_envelope, image_envelope, validate_images,
 };
 use crate::error::chain_text;
 use crate::hmac::sha256_hex;
-use crate::types::{MediaMetadata, PartSpec, ReplyFile};
+use crate::types::{MAX_SINGLE_FILE_BYTES, MediaMetadata, PartSpec, ReplyFile};
 
 fn png(index: usize, data: &Bytes) -> PartSpec<'_> {
     PartSpec {

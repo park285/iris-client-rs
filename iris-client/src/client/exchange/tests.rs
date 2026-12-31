@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::assert_matches;
 
 use super::{
     BodyBuffer, RESPONSE_READ_AHEAD_BYTES, ResponseBuffer, TRAILER_MAX_BYTES,
@@ -99,7 +100,7 @@ fn trailer_check_rejects_non_whitespace_before_size_limits() {
     }
     .push(&oversized_garbage)
     .expect_err("non-whitespace garbage");
-    assert!(matches!(error.kind(), ErrorKind::UnexpectedResponseBytes));
+    assert_matches!(error.kind(), ErrorKind::UnexpectedResponseBytes);
 
     let oversized_spaces = vec![b' '; TRAILER_MAX_BYTES + 1];
     let error = Trailer { seen: 0, total: 0 }

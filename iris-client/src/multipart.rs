@@ -10,8 +10,6 @@ use bytes::Bytes;
 
 use crate::error::Error;
 use crate::hmac::digest_hex;
-#[cfg(test)]
-use crate::types::MAX_SINGLE_FILE_BYTES;
 use crate::types::{MediaMetadata, PartSpec, ReplyFile};
 
 pub const MAX_IMAGES_PER_REQUEST: usize = 8;

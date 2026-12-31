@@ -2,6 +2,8 @@
 
 ## 미출시
 
+- 내부 구현과 시험을 Rust 1.101 표준 API(`assert_matches!` 등)로 정리했습니다. 공개 API와 동작은 같습니다.
+
 ## v0.5.0 - 2026-12-30
 
 - **호환성 변경(발송):** 멱등성 키는 `ClientRequestId`로 받고, `send_*`는 방·종류와 202 접수를 확인한 `ReplyReceipt`를 반환합니다. `get_reply_status`는 `impl AsRef<str>`을 받습니다.

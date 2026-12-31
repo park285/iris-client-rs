@@ -12,20 +12,8 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     jsonv::Syntax::STRICT.from_bytes(bytes).map_err(Error::json)
 }
 
-#[cfg(test)]
-pub fn decode_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
-    jsonv::Syntax::STRICT.from_str(text).map_err(Error::json)
-}
-
 pub fn decode_validated<T: DeserializeOwned>(raw: &jsonv::RawJson) -> Result<T, Error> {
     raw.decode(jsonv::Syntax::STRICT).map_err(Error::json)
-}
-
-#[cfg(test)]
-pub fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
-    jsonv::Syntax::STRICT
-        .validate_bytes(bytes)
-        .map_err(Error::json)
 }
 
 #[expect(
