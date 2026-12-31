@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 
 pub use self::media::{MEDIA_MAX_COUNT, MEDIA_MAX_TOTAL_BYTES, normalize_request};
 pub use self::media::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
-#[cfg(test)]
-pub use self::reply::MAX_SINGLE_FILE_BYTES;
 pub use self::reply::{
     FileOptions, ImageOptions, MentionUserId, ReplyAcceptedResponse, ReplyFile, ReplyMention,
     ReplyMeta, ReplyPayload, ReplyState, ReplyStatusSnapshot, TextOptions,

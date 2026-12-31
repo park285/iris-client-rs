@@ -11,7 +11,7 @@ use crate::json::nullable;
 use crate::mime::MediaContentType;
 use crate::receipt::ClientRequestId;
 
-pub const MAX_SINGLE_FILE_BYTES: usize = 30 * 1024 * 1024;
+pub(super) const MAX_SINGLE_FILE_BYTES: usize = 30 * 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_FILE_MIME_BYTES: usize = 127;
 

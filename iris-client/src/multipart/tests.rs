@@ -8,7 +8,7 @@ use super::{
 };
 use crate::error::chain_text;
 use crate::hmac::sha256_hex;
-use crate::types::{MAX_SINGLE_FILE_BYTES, MediaMetadata, PartSpec, ReplyFile};
+use crate::types::{MediaMetadata, PartSpec, ReplyFile};
 
 fn png(index: usize, data: &Bytes) -> PartSpec<'_> {
     PartSpec {
@@ -158,39 +158,4 @@ fn file_envelope_carries_metadata_then_file_part() {
         String::from_utf8_lossy(metadata)
     );
     assert_eq!(String::from_utf8(body).expect("utf8"), expected);
-}
-
-#[test]
-fn reply_file_validates_and_normalizes_at_construction() {
-    let file = ReplyFile::new(
-        "분기 보고서 final.PDF",
-        "Application/PDF",
-        Bytes::from_static(b"payload"),
-    )
-    .expect("valid");
-    assert_eq!(file.content_type().as_str(), "application/pdf");
-    let rejected = [
-        ("a.txt", "text/plain", Bytes::new()),
-        (
-            "a.txt",
-            "text/plain",
-            Bytes::from(vec![0; MAX_SINGLE_FILE_BYTES + 1]),
-        ),
-        ("a\u{85}.txt", "text/plain", Bytes::from_static(b"a")),
-        ("../a.txt", "text/plain", Bytes::from_static(b"a")),
-        ("a\".txt", "text/plain", Bytes::from_static(b"a")),
-        ("a;.txt", "text/plain", Bytes::from_static(b"a")),
-        (
-            "a.txt",
-            "text/plain; charset=utf-8",
-            Bytes::from_static(b"a"),
-        ),
-        ("a.txt", "text", Bytes::from_static(b"a")),
-    ];
-    for (name, content_type, data) in rejected {
-        assert!(
-            ReplyFile::new(name, content_type, data).is_err(),
-            "{name:?} {content_type:?}"
-        );
-    }
 }

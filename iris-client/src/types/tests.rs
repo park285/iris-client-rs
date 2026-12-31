@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 use serde_json::json;
 
+use super::reply::MAX_SINGLE_FILE_BYTES;
 use super::{
     MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent, MentionUserId,
     NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest, ReplyAcceptedResponse,
@@ -344,5 +345,40 @@ fn client_id_and_server_receipt_have_different_boundaries() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn reply_file_validates_and_normalizes_at_construction() {
+    let file = ReplyFile::new(
+        "분기 보고서 final.PDF",
+        "Application/PDF",
+        Bytes::from_static(b"payload"),
+    )
+    .expect("valid");
+    assert_eq!(file.content_type().as_str(), "application/pdf");
+    let rejected = [
+        ("a.txt", "text/plain", Bytes::new()),
+        (
+            "a.txt",
+            "text/plain",
+            Bytes::from(vec![0; MAX_SINGLE_FILE_BYTES + 1]),
+        ),
+        ("a\u{85}.txt", "text/plain", Bytes::from_static(b"a")),
+        ("../a.txt", "text/plain", Bytes::from_static(b"a")),
+        ("a\".txt", "text/plain", Bytes::from_static(b"a")),
+        ("a;.txt", "text/plain", Bytes::from_static(b"a")),
+        (
+            "a.txt",
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"a"),
+        ),
+        ("a.txt", "text", Bytes::from_static(b"a")),
+    ];
+    for (name, content_type, data) in rejected {
+        assert!(
+            ReplyFile::new(name, content_type, data).is_err(),
+            "{name:?} {content_type:?}"
+        );
     }
 }
