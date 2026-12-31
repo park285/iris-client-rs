@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::thread;
 
 use serde::Deserialize;
@@ -290,8 +291,9 @@ fn validate_authority_rejects_invalid_inputs_as_invalid_input() {
     assert!(validate_authority("[2001:db8::1]:443").is_ok());
     for invalid in ["", " webhook.example", "host]", "webhook.example:0"] {
         let error = validate_authority(invalid).expect_err("invalid authority");
-        assert!(
-            matches!(error.kind(), ErrorKind::InvalidInput(_)),
+        assert_matches!(
+            error.kind(),
+            ErrorKind::InvalidInput(_),
             "{invalid:?}: {error}"
         );
     }

@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::future::ready;
 use std::io::Write;
 use std::time::Duration;
@@ -153,10 +154,7 @@ async fn builder_reports_missing_and_empty_ca_files() {
         .bot_token("token")
         .build()
         .expect_err("missing CA");
-    assert!(
-        matches!(missing.kind(), ErrorKind::MissingH3CaCertFile),
-        "{missing}"
-    );
+    assert_matches!(missing.kind(), ErrorKind::MissingH3CaCertFile, "{missing}");
     let mut empty = tempfile::NamedTempFile::new().expect("temp file");
     empty.write_all(b"").expect("write");
     let path = empty.path().to_str().expect("utf-8 path").to_owned();

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use super::{
-    ValueScanner, decode, decode_str, decode_validated, nullable, nullable_elements, validate_bytes,
+    DeserializeOwned, Error, ValueScanner, decode, decode_validated, nullable, nullable_elements,
 };
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -227,4 +227,14 @@ fn value_scanner_leaves_string_validation_to_the_decoder() {
         assert_eq!(scan(&[input]), Some(input.len()));
         assert!(decode::<String>(input).is_err());
     }
+}
+
+fn decode_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
+    jsonv::Syntax::STRICT.from_str(text).map_err(Error::json)
+}
+
+fn validate_bytes(bytes: &[u8]) -> Result<(), Error> {
+    jsonv::Syntax::STRICT
+        .validate_bytes(bytes)
+        .map_err(Error::json)
 }

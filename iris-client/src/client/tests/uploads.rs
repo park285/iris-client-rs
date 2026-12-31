@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::future::ready;
 
 use bytes::Bytes;
@@ -191,10 +192,10 @@ async fn full_batch_reports_payload_errors_before_the_first_unknown_format() {
             .send_multiple_images("room-a", &images, &meta)
             .await
             .expect_err("unknown format");
-        assert!(matches!(
+        assert_matches!(
             error.kind(),
-            ErrorKind::InvalidInput(message) if message == "iris: unrecognized image format"
-        ));
+            ErrorKind::InvalidInput(message) if message == "iris: unrecognized image format",
+        );
         assert_eq!(
             chain_text(&error),
             format!(
