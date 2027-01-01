@@ -15,13 +15,13 @@ use super::support::{
     serve_protected, success_for,
 };
 use crate::client::request;
-use crate::client::{Client, PATH_REPLY};
 use crate::error::{Error, HttpError};
 use crate::hmac::IRIS_NONCE;
 use crate::types::{
     FileOptions, ImageOptions, MediaChunkRequest, MediaKind, QueryRecentMessagesRequest, ReplyFile,
     ReplyMeta, TextOptions,
 };
+use crate::{Client, PATH_REPLY};
 
 type Answer = fn() -> Reply;
 type TurnAnswer = fn(&Turn) -> Reply;

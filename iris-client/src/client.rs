@@ -3,6 +3,7 @@ mod exchange;
 mod request;
 mod retry_after;
 mod send;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -15,37 +16,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::Method;
+use iris_h3::DialGuard;
 use tokio::time::Instant;
 
-use self::epoch::Epoch;
 use self::request::Call;
-use crate::endpoint::{self, BaseEndpoint};
-use crate::error::{Error, ErrorKind, TransportError, redacted_url};
+use self::state::{Closing, Epoch, Inner};
+use crate::endpoint;
 use crate::hmac::Signer;
 use crate::media;
+use crate::receipt::safe_path_segment;
 use crate::request_target::build_target;
-use crate::transport::{Body, DialGuard, H3Transport, Outgoing, Transport};
+use crate::transport::{Body, H3Transport, Outgoing, Transport};
 use crate::types::{
     MediaChunkRequest, MediaChunkResponse, MemberListResponse, NicknameHistorySearchResponse,
     QueryMemberStatsRequest, QueryRecentMessagesRequest, RecentMessagesResponse,
     ReplyStatusSnapshot, RoomEventRecord, RoomListResponse, StatsResponse,
 };
+use crate::{
+    error::{Error, ErrorKind, TransportError},
+    redact::redacted_url,
+};
+use crate::{
+    limits::LONGEST_WAIT,
+    paths::{
+        PATH_QUERY_MEMBER_STATS, PATH_QUERY_RECENT_MESSAGES, PATH_READY, PATH_REPLY_STATUS,
+        PATH_ROOMS,
+    },
+};
 
-pub const PATH_REPLY: &str = "/reply";
-pub const PATH_REPLY_STATUS: &str = "/reply-status";
-pub const PATH_READY: &str = "/ready";
-pub const PATH_HEALTH: &str = "/health";
-pub const PATH_ROOMS: &str = "/rooms";
-pub const PATH_QUERY_MEMBER_STATS: &str = "/query/member-stats";
-pub const PATH_QUERY_RECENT_MESSAGES: &str = "/query/recent-messages";
-pub const PATH_AUTH_EPOCH: &str = "/auth/epoch";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const LONGEST_WAIT: Duration = Duration::from_hours(30 * 365 * 24);
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_DRAIN_MAX_BYTES: usize = 4 << 10;
-const CLIENT_REQUEST_ID_MIN: usize = 8;
-const CLIENT_REQUEST_ID_MAX: usize = 160;
-const PATH_SEGMENT_MAX: usize = 160;
 const MIME_IMAGE_PNG: &str = "image/png";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -232,38 +233,6 @@ impl ClientBuilder {
     }
 }
 
-pub struct Inner {
-    base: BaseEndpoint,
-    signer: Signer,
-    transport: Transport,
-    timeout: Duration,
-    http1_probe_only: bool,
-    epoch: Epoch,
-    closed: AtomicBool,
-    closing: tokio::sync::Mutex<Closing>,
-}
-
-enum Closing {
-    Pending,
-    Running(tokio::task::JoinHandle<()>),
-    Complete,
-}
-
-impl Inner {
-    async fn close_transport(self: Arc<Self>) {
-        if let Transport::H3(transport) = &self.transport {
-            transport.close().await;
-        }
-    }
-
-    fn check_open(&self) -> Result<(), Error> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::not_sent("", Some(Error::closed(None))));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -277,47 +246,6 @@ impl fmt::Debug for Client {
             .field("timeout", &self.inner.timeout)
             .finish_non_exhaustive()
     }
-}
-
-const fn request_id_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-}
-
-pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
-    let id = id.trim();
-    let valid = (CLIENT_REQUEST_ID_MIN..=CLIENT_REQUEST_ID_MAX).contains(&id.len())
-        && id.bytes().all(request_id_byte);
-    if valid {
-        return Ok(());
-    }
-    Err(Error::invalid_input(
-        "iris: clientRequestId must be 8..160 ASCII bytes using [A-Za-z0-9._:-]",
-    ))
-}
-
-pub fn safe_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Error> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(Error::invalid_input(format!(
-            "iris: {label} must not be blank"
-        )));
-    }
-    if trimmed.len() > PATH_SEGMENT_MAX {
-        return Err(Error::invalid_input(format!(
-            "iris: {label} must be <= {PATH_SEGMENT_MAX} ASCII bytes"
-        )));
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(Error::invalid_input(format!(
-            "iris: {label} must not be a dot segment"
-        )));
-    }
-    if !trimmed.bytes().all(request_id_byte) {
-        return Err(Error::invalid_input(format!(
-            "iris: {label} must use only [A-Za-z0-9._:-]"
-        )));
-    }
-    Ok(trimmed)
 }
 
 impl Client {
@@ -384,7 +312,7 @@ impl Client {
         request: &QueryMemberStatsRequest,
     ) -> Result<StatsResponse, Error> {
         self.inner.check_open()?;
-        let capacity = 64 + request.period.as_ref().map_or(0, String::len);
+        let capacity = (64 + request.period.as_ref().map_or(0, String::len)).max(128);
         let call = Call::json(PATH_QUERY_MEMBER_STATS, request, true, capacity)?;
         self.inner
             .request_typed(&call)

@@ -1,6 +1,6 @@
 use super::support::{ACCEPTED, EPOCH, Reply, replying, serve_protected};
-use crate::client::{PATH_REPLY, PATH_ROOMS};
 use crate::types::TextOptions;
+use crate::{PATH_REPLY, PATH_ROOMS};
 
 #[tokio::test]
 async fn send_message_posts_signed_text_reply() {

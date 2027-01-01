@@ -2,8 +2,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
 
 use super::request::Call;
-use super::{Client, MIME_IMAGE_PNG, PATH_REPLY};
-use crate::ReplyReceipt;
+use super::{Client, MIME_IMAGE_PNG};
 use crate::error::Error;
 use crate::hmac::hex_into;
 use crate::mime::MediaContentType;
@@ -12,6 +11,7 @@ use crate::types::{
     FileOptions, ImageOptions, MediaMetadata, PartSpec, ReplyFile, ReplyMention, ReplyMeta,
     ReplyPayload, ReplyRequest, TextOptions,
 };
+use crate::{PATH_REPLY, ReplyReceipt};
 
 const ALLOWED_MEDIA_TYPES: [&str; 5] = [
     MIME_IMAGE_PNG,
@@ -254,11 +254,11 @@ impl Client {
             thread_id: checked.thread_id,
             mentions,
         };
-        let call = Call::json_with(
+        let call = Call::json(
             PATH_REPLY,
+            &request,
             checked.client_request_id.is_some(),
             request.capacity_hint(),
-            |out| request.write_json(out),
         )?;
         let (status, response) = self.inner.request_typed(&call).await?;
         ReplyReceipt::from_response(status, response, room, kind)

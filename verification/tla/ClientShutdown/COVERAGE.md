@@ -8,7 +8,7 @@
 
 | 전이 | 대응하는 `iris-client/src/` 코드 |
 |---|---|
-| `Check` | `client.rs`의 `Inner::check_open`, `client/request.rs`의 `check_probe_route`, `client/epoch.rs`의 로딩 잠금 획득 직후 검사와 `client/exchange.rs`의 `dispatch` 진입 검사를 포함합니다. `client/send.rs` 등 각 진입점의 반복 검사는 첫 단계로 묶습니다. |
+| `Check` | `client/state.rs`의 `Inner::check_open`, `client/request.rs`의 `check_probe_route`, `client/epoch.rs`의 로딩 잠금 획득 직후 검사와 `client/exchange.rs`의 `dispatch` 진입 검사를 포함합니다. `client/send.rs` 등 각 진입점의 반복 검사는 첫 단계로 묶습니다. |
 | `Dispatch`, `Return` | 마지막 허가와 실제 호출, 반환을 분리한다. 허가 이후 종료가 끼어들 수 있다. 실제 전송 결과가 실패일 수도 있다. `PreserveDispatchedResult`는 관측된 결과를 SDK 종료 플래그만으로 덮어쓰는지 검사한다. |
 | `StartClose`, `Lock`, `Spawn` | `Client::close`의 첫 실행에서 공유 플래그를 설정한다. `finish_close`는 뮤텍스를 잡고 H3 정리 작업의 핸들을 보관한다. |
 | `CancelWaiter`, `FinishTask`, `LoseRuntime`, `Join`, `ReturnClose` | 대기 취소는 잠금만 놓는다. 작업 성공은 `Complete`, 작업 취소를 확인한 경우는 `Pending`으로 돌아간다. 작업의 생존 개수와 완료 확인을 별도로 기록한다. |

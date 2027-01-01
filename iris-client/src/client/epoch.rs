@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use http::Method;
 use httputil::ReadError;
@@ -9,18 +9,13 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::exchange::{read_capped, read_error_body_capped, retry_after_of};
-use super::{Inner, PATH_AUTH_EPOCH};
+use super::state::Inner;
 use crate::error::{Error, ErrorKind, HttpError, TransportError};
 use crate::json;
 use crate::transport::{Outgoing, bounded, check_send_deadline};
 
+const PATH_AUTH_EPOCH: &str = "/auth/epoch";
 const RESPONSE_MAX_BYTES: usize = 1024;
-
-#[derive(Default)]
-pub struct Epoch {
-    value: Mutex<Option<Arc<str>>>,
-    loading: tokio::sync::Mutex<()>,
-}
 
 #[derive(Deserialize)]
 struct EpochDocument {
@@ -45,27 +40,6 @@ fn transport_error(op: &str, cause: Error) -> Error {
         Error::not_sent("", Some(cause))
     };
     Error::transport(TransportError::new(op, PATH_AUTH_EPOCH, false, Some(cause)))
-}
-
-impl Epoch {
-    fn value(&self) -> MutexGuard<'_, Option<Arc<str>>> {
-        self.value.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn current(&self) -> Option<Arc<str>> {
-        self.value().clone()
-    }
-
-    fn store(&self, epoch: &Arc<str>) {
-        *self.value() = Some(Arc::clone(epoch));
-    }
-
-    pub(super) fn forget(&self, used: &str) {
-        let mut value = self.value();
-        if value.as_deref() == Some(used) {
-            *value = None;
-        }
-    }
 }
 
 impl Inner {

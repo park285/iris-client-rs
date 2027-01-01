@@ -7,10 +7,11 @@ use serde_json::json;
 use super::reply::MAX_SINGLE_FILE_BYTES;
 use super::{
     MediaMetadata, MemberListResponse, MemberNicknameUpdatedEvent, MentionUserId,
-    NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest, ReplyAcceptedResponse,
-    ReplyFile, ReplyMention, ReplyMeta, ReplyPayload, ReplyRequest, ReplyState,
-    ReplyStatusSnapshot, RoomListResponse, StatsResponse,
+    NicknameHistorySearchResponse, PartSpec, QueryRecentMessagesRequest, ReplyFile, ReplyMention,
+    ReplyMeta, ReplyPayload, ReplyRequest, ReplyState, ReplyStatusSnapshot, RoomListResponse,
+    StatsResponse,
 };
+use crate::ReplyAcceptedResponse;
 use crate::json::decode;
 use crate::mime::MediaContentType;
 
@@ -55,8 +56,7 @@ fn reply_request_json_omits_empty_options() {
         ),
     ];
     for (request, expected) in cases {
-        let mut body = Vec::new();
-        request.write_json(&mut body).expect("encode");
+        let body = serde_json::to_vec(&request).expect("encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
         assert_eq!(value, expected);
     }
@@ -70,8 +70,7 @@ fn rich_text_escapes_room_and_data_without_changing_signed_field_order() {
         data: "\0\n\t\",\"type\":\"text",
         ..text_request(Some("fixture-id"), Some("42"))
     };
-    let mut body = Vec::new();
-    request.write_json(&mut body).expect("encode");
+    let body = serde_json::to_vec(&request).expect("encode");
     assert_eq!(
         body,
         r#"{"clientRequestId":"fixture-id","type":"richtext","room":"방\"\\","data":"\u0000\n\t\",\"type\":\"text","threadId":"42"}"#.as_bytes()
@@ -90,12 +89,14 @@ fn reply_request_json_encodes_numeric_and_text_mentions() {
             NonZeroU32::new(3).expect("nz"),
         )
         .expect("range"),
-        ReplyMention::by_nickname(MentionUserId::Text("talk-text-id".to_owned()), "홍길동")
-            .expect("text mention"),
+        ReplyMention::by_nickname(
+            MentionUserId::Text("　talk-text-id \n".to_owned()),
+            "홍길동",
+        )
+        .expect("text mention"),
     ];
     request.mentions = &mentions;
-    let mut body = Vec::new();
-    request.write_json(&mut body).expect("encode");
+    let body = serde_json::to_vec(&request).expect("encode");
     assert_eq!(
         body,
         r#"{"type":"text","room":"room-a","data":"@홍길동 hello","mentions":[{"userId":123456789,"nickname":"홍길동"},{"userId":987654321,"at":[1],"len":3},{"userId":"talk-text-id","nickname":"홍길동"}]}"#.as_bytes()

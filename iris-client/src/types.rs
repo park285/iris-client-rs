@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 pub use self::media::{MEDIA_MAX_COUNT, MEDIA_MAX_TOTAL_BYTES, normalize_request};
 pub use self::media::{MediaChunkRequest, MediaChunkRequestBuilder, MediaChunkResponse, MediaKind};
 pub use self::reply::{
-    FileOptions, ImageOptions, MentionUserId, ReplyAcceptedResponse, ReplyFile, ReplyMention,
-    ReplyMeta, ReplyPayload, ReplyState, ReplyStatusSnapshot, TextOptions,
+    FileOptions, ImageOptions, MentionUserId, ReplyFile, ReplyMention, ReplyMeta, ReplyPayload,
+    ReplyState, ReplyStatusSnapshot, TextOptions,
 };
 pub use self::reply::{MediaMetadata, PartSpec, ReplyRequest};
 use crate::error::Error;

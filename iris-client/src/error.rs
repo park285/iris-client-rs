@@ -1,4 +1,4 @@
-mod http;
+pub mod http;
 #[cfg(test)]
 mod tests;
 
@@ -9,7 +9,8 @@ use std::sync::Arc;
 pub use self::http::{
     AUTH_EPOCH_MISMATCH_CODE, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS,
     HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN,
-    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError, ReplyConflict, TransportError,
+    HTTP_ERROR_CODE_CLIENT_REQUEST_ID_PAYLOAD_MISMATCH, HttpError,
+    REPLY_FAILURE_REASON_ROOM_NOT_JOINED, ReplyConflict, TransportError,
 };
 pub use crate::redact::redacted_url;
 
@@ -398,7 +399,7 @@ impl Error {
     pub fn is_invalid_reply_receipt(&self) -> bool {
         matches!(self.kind(), ErrorKind::InvalidReplyReceipt(_))
             || self.transport_error().is_some_and(|transport| {
-                transport.url() == crate::PATH_REPLY
+                transport.url() == crate::paths::PATH_REPLY
                     && matches!(
                         transport.cause().map(Self::kind),
                         Some(
