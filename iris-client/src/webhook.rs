@@ -9,8 +9,8 @@ mod verify;
 
 pub use self::context::MessageContext;
 pub use self::handler::{
-    Admission, BoxError, Handler, HandlerBuilder, MessageAdmitter, Metrics, SetOnceNonceStore,
-    SignatureVersionDiagnostics,
+    Admission, BoxError, DEFAULT_MAX_BODY_BYTES, Handler, HandlerBuilder, MessageAdmitter, Metrics,
+    SetOnceNonceStore, SignatureVersionDiagnostics,
 };
 pub use self::message::{
     EventPayload, Message, MessageJson, WebhookMention, WebhookRequest, decode_message,

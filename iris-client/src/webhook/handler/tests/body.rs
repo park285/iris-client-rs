@@ -377,7 +377,7 @@ fn builder_requires_token() {
 }
 
 #[test]
-fn builder_rejects_zero_timeouts_and_normalizes_zero_body_limit() {
+fn builder_rejects_zero_timeouts_and_zero_body_limit() {
     assert!(
         test_builder()
             .token("t")
@@ -396,9 +396,17 @@ fn builder_rejects_zero_timeouts_and_normalizes_zero_body_limit() {
             .to_string()
             .contains("nonce_timeout must be positive")
     );
+    assert!(
+        test_builder()
+            .token("t")
+            .max_body_bytes(0)
+            .build()
+            .expect_err("zero max_body_bytes")
+            .to_string()
+            .contains("max_body_bytes must be positive")
+    );
     let handler = test_builder()
         .token(" final-token ")
-        .max_body_bytes(0)
         .build()
         .expect("handler");
     assert_eq!(handler.admit_timeout, Some(DEFAULT_ADMIT_TIMEOUT));

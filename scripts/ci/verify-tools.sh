@@ -57,7 +57,7 @@ elan_sha256() {
 
 fetch_verified() {
   local url="$1" dest="$2" sha="$3"
-  curl -fsSL -o "$dest" "$url" || { printf 'verify-tools: download failed: %s\n' "$url" >&2; return 1; }
+  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1024 --speed-time 30 -o "$dest" "$url" || { printf 'verify-tools: download failed: %s\n' "$url" >&2; return 1; }
   printf '%s  %s\n' "$sha" "$dest" | sha256sum --check --status ||
     { printf 'verify-tools: sha256 mismatch: %s\n' "$url" >&2; return 1; }
 }

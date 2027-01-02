@@ -18,6 +18,7 @@ use std::time::Duration;
 use http::Method;
 use iris_h3::DialGuard;
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use self::request::Call;
 use self::state::{Closing, Epoch, Inner};
@@ -91,7 +92,7 @@ pub struct RoomEventsQuery {
 #[non_exhaustive]
 pub struct ClientBuilder {
     base_url: String,
-    bot_token: String,
+    bot_token: Zeroizing<String>,
     transport: TransportKind,
     timeout: Duration,
     h3_server_name: Option<String>,
@@ -114,7 +115,7 @@ impl Default for ClientBuilder {
     fn default() -> Self {
         Self {
             base_url: String::new(),
-            bot_token: String::new(),
+            bot_token: Zeroizing::new(String::new()),
             transport: TransportKind::H3,
             timeout: DEFAULT_TIMEOUT,
             h3_server_name: None,
@@ -134,7 +135,7 @@ impl ClientBuilder {
 
     #[must_use]
     pub fn bot_token(mut self, bot_token: impl Into<String>) -> Self {
-        self.bot_token = bot_token.into();
+        self.bot_token = Zeroizing::new(bot_token.into());
         self
     }
 

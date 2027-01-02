@@ -12,6 +12,7 @@ use http::{Method, Request, StatusCode, header};
 use http_body::Body;
 use httputil::ReadError;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use super::content_type;
 use super::lifecycle::{Lifecycle, Slot};
@@ -24,7 +25,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const DEFAULT_ADMIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_NONCE_TIMEOUT: Duration = Duration::from_millis(200);
-const DEFAULT_MAX_BODY_BYTES: u64 = 1 << 20;
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 1 << 20;
 const DEFAULT_REPLAY_WINDOW: Duration = Duration::from_mins(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,7 +93,7 @@ impl Diagnostics {
 pub struct HandlerBuilder<A, N> {
     admitter: A,
     nonce_store: N,
-    token: String,
+    token: Zeroizing<String>,
     metrics: Box<dyn Metrics>,
     admit_timeout: Option<Duration>,
     nonce_timeout: Option<Duration>,
@@ -112,7 +113,7 @@ impl<A, N> fmt::Debug for HandlerBuilder<A, N> {
 impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
     #[must_use]
     pub fn token(mut self, token: impl Into<String>) -> Self {
-        self.token = token.into();
+        self.token = Zeroizing::new(token.into());
         self
     }
 
@@ -148,11 +149,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
 
     #[must_use]
     pub const fn max_body_bytes(mut self, limit: u64) -> Self {
-        self.max_body_bytes = if limit == 0 {
-            DEFAULT_MAX_BODY_BYTES
-        } else {
-            limit
-        };
+        self.max_body_bytes = limit;
         self
     }
 
@@ -169,6 +166,11 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> HandlerBuilder<A, N> {
         if self.nonce_timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::invalid_input(
                 "iris: webhook nonce_timeout must be positive",
+            ));
+        }
+        if self.max_body_bytes == 0 {
+            return Err(Error::invalid_input(
+                "iris: webhook max_body_bytes must be positive",
             ));
         }
         Ok(Handler {
@@ -253,7 +255,7 @@ impl<A: MessageAdmitter, N: SetOnceNonceStore> Handler<A, N> {
         HandlerBuilder {
             admitter,
             nonce_store,
-            token: String::new(),
+            token: Zeroizing::new(String::new()),
             metrics: Box::new(NoopMetrics),
             admit_timeout: Some(DEFAULT_ADMIT_TIMEOUT),
             nonce_timeout: Some(DEFAULT_NONCE_TIMEOUT),

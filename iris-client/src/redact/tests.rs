@@ -84,6 +84,7 @@ fn redact_cow_borrows_when_clean_or_already_redacted() {
         "signature = ***",
         "signature=\"\"",
         "mysignature=ok",
+        "https://***@iris.test/reply?token=***&ok=1",
     ] {
         assert_matches!(
             redact_cow(clean),
@@ -95,6 +96,54 @@ fn redact_cow_borrows_when_clean_or_already_redacted() {
         redact_cow("Bearer\tsecret-123"),
         Cow::Owned(ref value) if value == "Bearer\t***",
     );
+}
+
+#[test]
+fn redacts_url_credentials_and_query_secrets() {
+    assert_eq!(
+        redact("connect https://alice:secret@iris.test:8443/reply?token=tok123&room=1#frag"),
+        "connect https://***@iris.test:8443/reply?token=***&room=1#frag"
+    );
+    assert_eq!(
+        redact("failed https://iris.test/v1?api_key=k-1&client_secret=s-2&ok=true"),
+        "failed https://iris.test/v1?api_key=***&client_secret=***&ok=true"
+    );
+    assert_eq!(
+        redact("not a url foo://a/b@c?plain=1"),
+        "not a url foo://a/b@c?plain=1"
+    );
+}
+
+#[test]
+fn credentials_follow_the_shared_logging_vectors() {
+    for (input, expected) in [
+        (
+            "요청 https://h/p?token=비밀값&x=1",
+            "요청 https://h/p?token=***&x=1",
+        ),
+        (
+            "요청 https://h/p?to\u{212A}en=hidden",
+            "요청 https://h/p?to\u{212A}en=***",
+        ),
+        (
+            "요청 https://h/p?\u{17F}ecret=hidden",
+            "요청 https://h/p?\u{17F}ecret=***",
+        ),
+        (
+            "요청 https://h/p?api_\u{212A}ey=hidden;x=1",
+            "요청 https://h/p?api_\u{212A}ey=***",
+        ),
+        ("?key=&token=a;secret=b&pwd=", "?key=&token=***&pwd="),
+        ("?token=abc,def#rest next", "?token=*** next"),
+        (
+            "주소 postgres://사용자:암호@db/app",
+            "주소 postgres://***@db/app",
+        ),
+        ("a://b://c@d://e@", "a://b://***@d://***@"),
+        ("http://u@a@b", "http://***@a@b"),
+    ] {
+        assert_eq!(redact(input), expected, "{input:?}");
+    }
 }
 
 #[test]
