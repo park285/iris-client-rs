@@ -167,6 +167,12 @@ fn error_body_is_capped_redacted_and_trimmed() {
         b"error context Bearer abcdef1234567890 trailing",
     );
     assert_eq!(redacted.body(), "error context Bearer *** trailing");
+    let filler = "x".repeat(495);
+    let straddling = format!("{filler} https://user:password@host/path");
+    assert_eq!(
+        HttpError::from_response(500, "/rooms", straddling.as_bytes()).body(),
+        format!("{filler} https://***@host")
+    );
     assert_eq!(
         HttpError::from_response(500, "/rooms", b"  boom \n").body(),
         "boom"

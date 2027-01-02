@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+# shellcheck shell=bash
 
 select_rust_scope() {
   if git diff --quiet --no-ext-diff --no-renames "$1" "$2" -- . \

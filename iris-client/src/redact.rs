@@ -2,7 +2,10 @@
 mod tests;
 
 use std::borrow::Cow;
+use std::ops::Range;
 
+const REDACTED: &str = "***";
+const SCHEME_END: &str = "://";
 const LINE_PREFIXES: [&str; 7] = [
     "authorization:",
     "x-iris-secret:",
@@ -12,8 +15,32 @@ const LINE_PREFIXES: [&str; 7] = [
     "cookie:",
     "set-cookie:",
 ];
+const QUERY_SECRET_KEYS: [&str; 11] = [
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "password",
+    "pwd",
+    "passwd",
+    "client_secret",
+    "secret",
+    "private_key",
+    "secret_key",
+];
+
+type Finder = fn(&str, usize) -> Option<Range<usize>>;
 
 pub fn redact_cow(text: &str) -> Cow<'_, str> {
+    let text = redact_headers_and_tokens(text);
+    let finders: [Finder; 2] = [find_query_secret, find_url_credentials];
+    finders.into_iter().fold(text, |current, find| {
+        let masked = mask_ranges(&current, find);
+        masked.map_or(current, Cow::Owned)
+    })
+}
+
+fn redact_headers_and_tokens(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut output: Option<String> = None;
     let mut copied = 0;
@@ -27,10 +54,10 @@ pub fn redact_cow(text: &str) -> Cow<'_, str> {
             pos += 1;
             continue;
         };
-        if &text[start..end] != "***" {
+        if &text[start..end] != REDACTED {
             let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
             buffer.push_str(&text[copied..start]);
-            buffer.push_str("***");
+            buffer.push_str(REDACTED);
             copied = end;
         }
         pos = next;
@@ -42,6 +69,107 @@ pub fn redact_cow(text: &str) -> Cow<'_, str> {
         }
         None => Cow::Borrowed(text),
     }
+}
+
+fn mask_ranges(text: &str, find: Finder) -> Option<String> {
+    let mut output: Option<String> = None;
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(Range { start, end }) = find(text, from) {
+        if &text[start..end] != REDACTED {
+            let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
+            buffer.push_str(&text[copied..start]);
+            buffer.push_str(REDACTED);
+            copied = end;
+        }
+        from = end;
+    }
+    output.map(|mut buffer| {
+        buffer.push_str(&text[copied..]);
+        buffer
+    })
+}
+
+fn find_query_secret(text: &str, from: usize) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    loop {
+        at += 1 + bytes[at..]
+            .iter()
+            .position(|byte| matches!(byte, b'?' | b'&' | b';'))?;
+        let Some(start) = QUERY_SECRET_KEYS
+            .iter()
+            .find_map(|key| after_assignment(&text[at..], key))
+            .map(|length| at + length)
+        else {
+            continue;
+        };
+        let end = end_of(bytes, start, |byte| {
+            *byte == b'&' || byte.is_ascii_whitespace()
+        });
+        if end > start {
+            return Some(start..end);
+        }
+    }
+}
+
+fn after_assignment(text: &str, key: &str) -> Option<usize> {
+    let mut letters = text.char_indices();
+    for expected in key.chars() {
+        let (_, letter) = letters.next()?;
+        if ascii_fold(letter) != expected {
+            return None;
+        }
+    }
+    match letters.next()? {
+        (index, '=') => Some(index + 1),
+        _ => None,
+    }
+}
+
+fn find_url_credentials(text: &str, from: usize) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    loop {
+        let colon = at + text[at..].find(SCHEME_END)?;
+        let start = colon + SCHEME_END.len();
+        let end = end_of(bytes, start, |byte| {
+            matches!(byte, b'/' | b'@') || byte.is_ascii_whitespace()
+        });
+        if end > start && bytes.get(end) == Some(&b'@') && ends_with_scheme(text, from, colon) {
+            return Some(start..end);
+        }
+        at = start;
+    }
+}
+
+fn ends_with_scheme(text: &str, from: usize, colon: usize) -> bool {
+    text[from..colon]
+        .char_indices()
+        .rev()
+        .take_while(|(_, letter)| {
+            let folded = ascii_fold(*letter);
+            folded.is_ascii_alphanumeric() || matches!(folded, '+' | '.' | '-')
+        })
+        .any(|(index, letter)| {
+            ascii_fold(letter).is_ascii_alphabetic()
+                && has_word_boundary(text.as_bytes(), from + index)
+        })
+}
+
+const fn ascii_fold(letter: char) -> char {
+    match letter {
+        '\u{17F}' => 's',
+        '\u{212A}' => 'k',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn end_of(bytes: &[u8], start: usize, stop: impl Fn(&u8) -> bool) -> usize {
+    bytes[start..]
+        .iter()
+        .position(stop)
+        .map_or(bytes.len(), |offset| start + offset)
 }
 
 pub fn redact(text: &str) -> String {

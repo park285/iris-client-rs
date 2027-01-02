@@ -2,6 +2,9 @@
 
 ## 미출시
 
+- **호환성 변경(웹훅):** `HandlerBuilder::max_body_bytes(0)`은 이제 `build()`에서 오류를 반환합니다. 전에는 기본값 1 MiB로 조용히 바꿨습니다. 기본값은 `webhook::DEFAULT_MAX_BODY_BYTES`로 공개합니다.
+- `redact`와 `redact_cow`가 URL의 `사용자:비밀번호@`와 `token`·`key` 같은 쿼리 값도 가립니다. 쿼리 이름 목록은 `iris-shared-logging`과 같습니다. 오류 본문은 512바이트로 자르기 전에 가리므로 잘린 자리에 비밀번호 일부가 남지 않습니다.
+- `ClientBuilder`와 웹훅 `HandlerBuilder`는 보관하던 토큰을 해제할 때 메모리에서 지웁니다.
 - 내부 구현과 시험을 Rust 1.101 표준 API(`assert_matches!` 등)로 정리했습니다. 공개 API와 동작은 같습니다.
 - 제품 파일의 시험 전용 재수출을 제거하고 관련 시험을 소유 모듈로 옮겼습니다. 공개 API와 동작은 같습니다.
 - 요청 ID, 응답, 오류, 전송 모듈의 소유 관계를 정리해 서로 참조하던 모듈을 나눴습니다. 공개 API와 동작은 같습니다.
