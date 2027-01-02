@@ -19,7 +19,8 @@ use super::retry_after::parse_retry_after;
 use super::state::Inner;
 use crate::endpoint::BaseEndpoint;
 use crate::error::{
-    AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError, redacted_url,
+    AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED,
+    HttpError, TransportError, redacted_url,
 };
 use crate::json::{self, ValueScanner, is_space};
 use crate::receipt::RequestId;
@@ -452,7 +453,7 @@ fn parse_http_error(payload: &[u8]) -> Option<CodeDocument> {
     let code = document.code.trim();
     if matches!(
         code,
-        AUTH_EPOCH_MISMATCH_CODE | crate::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED
+        AUTH_EPOCH_MISMATCH_CODE | HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED
     ) && code != document.code
     {
         return None;
@@ -521,7 +522,7 @@ pub async fn read_error_response(
     {
         failure = failure.with_code(Some(document.code));
         if incoming.status == 409
-            && failure.code() == Some(crate::error::http::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
+            && failure.code() == Some(HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
         {
             let request_id = document.request_id.map(RequestId::new).transpose();
             failure = match request_id {
