@@ -14,15 +14,15 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
-use super::Inner;
 use super::request::{Call, Signed};
 use super::retry_after::parse_retry_after;
-use crate::RequestId;
+use super::state::Inner;
 use crate::endpoint::BaseEndpoint;
 use crate::error::{
     AUTH_EPOCH_MISMATCH_CODE, Error, ErrorKind, HttpError, TransportError, redacted_url,
 };
 use crate::json::{self, ValueScanner, is_space};
+use crate::receipt::RequestId;
 use crate::transport::{Body, Incoming, Outgoing, bounded, content_length};
 
 pub const TYPED_RESPONSE_MAX_BYTES: usize = 16 << 20;
@@ -521,7 +521,7 @@ pub async fn read_error_response(
     {
         failure = failure.with_code(Some(document.code));
         if incoming.status == 409
-            && failure.code() == Some(crate::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
+            && failure.code() == Some(crate::error::http::HTTP_ERROR_CODE_CLIENT_REQUEST_ID_FAILED)
         {
             let request_id = document.request_id.map(RequestId::new).transpose();
             failure = match request_id {

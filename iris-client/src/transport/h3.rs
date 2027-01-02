@@ -3,10 +3,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iris_h3::DialGuard;
 use iris_h3::{Client, ClientOptions, Kind, QuicSettings};
 use tokio::time::Instant;
 
-use super::{Body, DialGuard, Incoming, Outgoing, transport_failure};
+use super::{
+    failure::transport_failure,
+    message::{Body, Incoming, Outgoing},
+};
 use crate::endpoint::{BaseEndpoint, join_host_port};
 use crate::error::{Error, ErrorKind};
 

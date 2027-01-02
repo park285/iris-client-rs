@@ -4,7 +4,7 @@ mod tests;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::error::Error;
 
@@ -60,7 +60,8 @@ pub fn normalize_mime(value: &str) -> Result<String, Error> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
 pub struct MediaContentType(String);
 
 impl MediaContentType {
@@ -98,11 +99,5 @@ impl FromStr for MediaContentType {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::parse(value)
-    }
-}
-
-impl Serialize for MediaContentType {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
     }
 }

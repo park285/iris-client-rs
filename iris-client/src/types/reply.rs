@@ -39,7 +39,8 @@ fn normalize_file_content_type(content_type: &str) -> Result<MediaContentType, E
     Ok(parsed)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 #[non_exhaustive]
 pub enum MentionUserId {
     Text(String),
@@ -53,12 +54,14 @@ impl Default for MentionUserId {
 }
 
 impl MentionUserId {
-    pub(crate) fn normalized(self) -> Result<Self, String> {
+    fn normalized(self) -> Result<Self, Error> {
         match self {
             Self::Text(text) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
-                    return Err("iris: mention userId must not be blank".to_owned());
+                    return Err(Error::invalid_input(
+                        "iris: mention userId must not be blank",
+                    ));
                 }
                 if trimmed.len() == text.len() {
                     Ok(Self::Text(text))
@@ -66,19 +69,10 @@ impl MentionUserId {
                     Ok(Self::Text(trimmed.to_owned()))
                 }
             }
-            Self::Number(number) if number <= 0 => Err(format!(
+            Self::Number(number) if number <= 0 => Err(Error::invalid_input(format!(
                 "iris: mention userId must be positive, got {number}"
-            )),
-            Self::Number(number) => Ok(Self::Number(number)),
-        }
-    }
-}
-
-impl Serialize for MentionUserId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(text) => serializer.serialize_str(text),
-            Self::Number(number) => serializer.serialize_i64(*number),
+            ))),
+            Self::Number(_) => Ok(self),
         }
     }
 }
@@ -115,7 +109,7 @@ impl ReplyMention {
         at: Vec<NonZeroU32>,
         len: Option<NonZeroU32>,
     ) -> Result<Self, Error> {
-        let user_id = user_id.normalized().map_err(Error::invalid_input)?;
+        let user_id = user_id.normalized()?;
         let nickname = nickname.into();
         let has_nickname = !nickname.trim().is_empty();
         if !at.is_empty() && len.is_none() {
@@ -465,13 +459,6 @@ impl ReplyState {
         }
     }
 
-    pub const fn is_pending(&self) -> bool {
-        matches!(
-            crate::classify_reply_status(self),
-            crate::ReplyStatusClass::Pending
-        )
-    }
-
     pub fn as_str(&self) -> &str {
         match self {
             Self::Queued => "queued",
@@ -516,13 +503,18 @@ impl<'de> Deserialize<'de> for ReplyState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplyRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<&'a str>,
+    #[serde(rename = "type")]
     pub kind: &'a str,
     pub room: &'a str,
     pub data: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[ReplyMention]>::is_empty")]
     pub mentions: &'a [ReplyMention],
 }
 
@@ -552,34 +544,6 @@ impl ReplyRequest<'_> {
         } else {
             capacity
         }
-    }
-
-    pub fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
-        fn field<T: Serialize + ?Sized>(
-            out: &mut Vec<u8>,
-            prefix: &'static [u8],
-            value: &T,
-        ) -> serde_json::Result<()> {
-            out.extend_from_slice(prefix);
-            serde_json::to_writer(out, value)
-        }
-
-        out.push(b'{');
-        if let Some(id) = self.client_request_id {
-            field(out, br#""clientRequestId":"#, id)?;
-            out.push(b',');
-        }
-        field(out, br#""type":"#, self.kind)?;
-        field(out, br#","room":"#, self.room)?;
-        field(out, br#","data":"#, self.data)?;
-        if let Some(thread) = self.thread_id {
-            field(out, br#","threadId":"#, thread)?;
-        }
-        if !self.mentions.is_empty() {
-            field(out, br#","mentions":"#, self.mentions)?;
-        }
-        out.push(b'}');
-        Ok(())
     }
 }
 
@@ -620,22 +584,6 @@ pub struct MediaMetadata<'a> {
     pub images: Option<&'a [PartSpec<'a>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<[PartSpec<'a>; 1]>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[non_exhaustive]
-pub struct ReplyAcceptedResponse {
-    pub success: bool,
-    #[serde(default, deserialize_with = "nullable")]
-    pub delivery: String,
-    pub request_id: String,
-    #[serde(default, deserialize_with = "nullable")]
-    pub room: String,
-    #[serde(rename = "type", default, deserialize_with = "nullable")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duplicate: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

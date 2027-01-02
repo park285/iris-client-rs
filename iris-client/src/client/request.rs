@@ -9,15 +9,19 @@ use http::{HeaderMap, HeaderValue, Method};
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::{Inner, PATH_HEALTH, PATH_READY, PATH_REPLY};
-use crate::error::{Error, ErrorKind, redacted_url};
+use super::state::Inner;
 use crate::hmac::{
     EMPTY_BODY_SHA256_HEX, IRIS_BODY_SHA256, IRIS_NONCE, IRIS_SIGNATURE, IRIS_TIMESTAMP,
     Transcript, digest_hex, hex_into,
 };
 use crate::multipart::Envelope;
+use crate::paths::{PATH_HEALTH, PATH_READY, PATH_REPLY};
 use crate::request_target::{TargetError, canonical_request_target};
 use crate::transport::{Chunks, Outgoing};
+use crate::{
+    error::{Error, ErrorKind},
+    redact::redacted_url,
+};
 
 struct PostBody {
     chunks: Chunks,
@@ -40,21 +44,10 @@ impl<'a> Call<'a> {
         path: &'a str,
         body: &impl Serialize,
         idempotent: bool,
-        capacity_hint: usize,
-    ) -> Result<Self, Error> {
-        Self::json_with(path, idempotent, capacity_hint.max(128), |out| {
-            serde_json::to_writer(out, body)
-        })
-    }
-
-    pub(super) fn json_with(
-        path: &'a str,
-        idempotent: bool,
         capacity: usize,
-        encode: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
     ) -> Result<Self, Error> {
         let mut payload = Vec::with_capacity(capacity);
-        encode(&mut payload)
+        serde_json::to_writer(&mut payload, body)
             .map_err(|error| Error::caused(format!("post {path}: encode request body"), error))?;
         Ok(Self {
             path,

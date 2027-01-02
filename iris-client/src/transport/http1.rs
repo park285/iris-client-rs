@@ -7,7 +7,10 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use super::{Body, Chunks, Driver, Incoming, Outgoing, transport_failure};
+use super::{
+    failure::transport_failure,
+    message::{Body, Chunks, Driver, Incoming, Outgoing},
+};
 use crate::endpoint::{BaseEndpoint, join_host_port};
 use crate::error::{Error, ErrorKind};
 

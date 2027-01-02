@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use iris_h3::CanonicalIp;
+use iris_h3::{DialGuard, GuardError, GuardFuture};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::client::LONGEST_WAIT;
 use crate::endpoint;
 use crate::error::{Error, ErrorKind, chain_text};
-use crate::transport::{DialGuard, GuardError, GuardFuture};
+use crate::limits::LONGEST_WAIT;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_STALE: Duration = Duration::from_mins(5);

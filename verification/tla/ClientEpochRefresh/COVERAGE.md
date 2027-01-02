@@ -4,13 +4,13 @@
 
 ## 모델과 구현
 
-경로는 `iris-client/src/` 아래다. `client.rs`의 클론은 같은 `Inner`를 공유한다.
+경로는 `iris-client/src/` 아래다. `client.rs`의 클론은 `client/state.rs`의 `Inner`와 epoch 캐시를 공유한다.
 
 | 전이 | 코드와 관찰 기준 |
 |---|---|
 | `Lookup`, `Acquire` | `client/epoch.rs`의 `auth_epoch`가 캐시를 읽고 비어 있으면 로딩 잠금을 기다린다. 잠금을 얻고 캐시를 다시 검사한다. `SingleLoader`는 진행 중인 조회 수를 세고 `ReuseLoadedEpoch`는 이미 채워진 캐시에서 대기자가 새 조회를 시작하는지 검사한다. |
 | `Store`, `Stop` | `fetch_auth_epoch`가 조회한 값을 저장하고 잠금을 놓는다. 실패·취소는 대기 또는 조회 중에도 종료할 수 있다. 서버가 바뀌는 동안 앞선 값의 조회가 완료될 수 있다. |
-| `Authorize`, `Send`, `Respond` | `client/request.rs`의 `sign`, `client/exchange.rs`의 `dispatch`와 `execute`, `client/epoch.rs`의 `forget`에 대응합니다. 유효하게 서명한 요청에 대한 401과 정확한 `AUTH_EPOCH_MISMATCH` 조합을 `mismatch`로 둡니다. 다른 401과 나머지 종결 결과를 구별합니다. |
+| `Authorize`, `Send`, `Respond` | `client/request.rs`의 `sign`, `client/exchange.rs`의 `dispatch`와 `execute`, `client/state.rs`의 `Epoch::forget`에 대응합니다. 유효하게 서명한 요청에 대한 401과 정확한 `AUTH_EPOCH_MISMATCH` 조합을 `mismatch`로 둡니다. 다른 401과 나머지 종결 결과를 구별합니다. |
 | 서버 교체와 시간 진행 | epoch 1부터 단조 증가시킨다. 시각 0·1·2는 기한 1의 전·경계·후다. `SameRequestAndDeadline`은 최초 ID·본문 토큰·절대 기한을 비교한다. 모든 비동기 작업이 기한에 정확히 중단된다는 주장은 하지 않는다. |
 
 `LateMismatchKeepsNewEpoch`와 `MismatchEvictsUsedEpoch`는 캐시 갱신 직후를 관찰한다.

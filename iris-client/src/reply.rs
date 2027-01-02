@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use crate::error::Error;
+use crate::error::{Error, REPLY_FAILURE_REASON_ROOM_NOT_JOINED};
 use crate::types::{ReplyState, ReplyStatusSnapshot};
 
 pub const REPLY_ADMISSION_RETENTION: Duration = Duration::from_hours(168);
@@ -13,7 +13,6 @@ pub const REPLY_REPLAY_HORIZON_MARGIN: Duration = Duration::from_hours(24);
 pub const REPLY_AUTOMATIC_REPLAY_HORIZON: Duration =
     REPLY_ADMISSION_RETENTION.saturating_sub(REPLY_REPLAY_HORIZON_MARGIN);
 pub const REPLY_REISSUE_MAX_GENERATIONS: u32 = 2;
-pub const REPLY_FAILURE_REASON_ROOM_NOT_JOINED: &str = "room_not_joined";
 
 const REISSUE_SUFFIX_PREFIX: &str = ":r";
 
@@ -53,7 +52,7 @@ pub fn reissued_client_request_id(base: &str, generation: u32) -> Result<String,
         });
     }
     let candidate = format!("{base}{REISSUE_SUFFIX_PREFIX}{generation}");
-    crate::client::validate_client_request_id(&candidate)
+    crate::receipt::validate_client_request_id(&candidate)
         .map_err(ReissueError::InvalidCandidate)?;
     Ok(candidate)
 }
@@ -135,6 +134,12 @@ impl ReplyStatusClass {
 impl fmt::Display for ReplyStatusClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl ReplyState {
+    pub const fn is_pending(&self) -> bool {
+        matches!(classify_reply_status(self), ReplyStatusClass::Pending)
     }
 }
 

@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
+use crate::receipt::RequestId;
 use crate::redact::{redact, redact_cow, redacted_url};
-use crate::{REPLY_FAILURE_REASON_ROOM_NOT_JOINED, RequestId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
@@ -30,6 +30,7 @@ pub const HTTP_ERROR_CODE_CLIENT_REQUEST_ID_OUTCOME_UNKNOWN: &str =
 pub const HTTP_ERROR_CODE_CLIENT_REQUEST_ID_ALREADY_EXISTS: &str =
     "CLIENT_REQUEST_ID_ALREADY_EXISTS";
 
+pub const REPLY_FAILURE_REASON_ROOM_NOT_JOINED: &str = "room_not_joined";
 pub const AUTH_EPOCH_MISMATCH_CODE: &str = "AUTH_EPOCH_MISMATCH";
 
 const ERROR_BODY_MAX: usize = 512;

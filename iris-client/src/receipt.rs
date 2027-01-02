@@ -1,18 +1,66 @@
-use crate::client::{safe_path_segment, validate_client_request_id};
-use crate::{Error, ErrorKind, ReplyAcceptedResponse};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, ErrorKind};
+use crate::json::nullable;
+
+const CLIENT_REQUEST_ID_MIN: usize = 8;
+const CLIENT_REQUEST_ID_MAX: usize = 160;
+const PATH_SEGMENT_MAX: usize = 160;
+
+const fn request_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+}
+
+pub fn validate_client_request_id(id: &str) -> Result<(), Error> {
+    let id = id.trim();
+    let valid = (CLIENT_REQUEST_ID_MIN..=CLIENT_REQUEST_ID_MAX).contains(&id.len())
+        && id.bytes().all(request_id_byte);
+    if valid {
+        return Ok(());
+    }
+    Err(Error::invalid_input(
+        "iris: clientRequestId must be 8..160 ASCII bytes using [A-Za-z0-9._:-]",
+    ))
+}
+
+pub fn safe_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "iris: {label} must not be blank"
+        )));
+    }
+    if trimmed.len() > PATH_SEGMENT_MAX {
+        return Err(Error::invalid_input(format!(
+            "iris: {label} must be <= {PATH_SEGMENT_MAX} ASCII bytes"
+        )));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(Error::invalid_input(format!(
+            "iris: {label} must not be a dot segment"
+        )));
+    }
+    if !trimmed.bytes().all(request_id_byte) {
+        return Err(Error::invalid_input(format!(
+            "iris: {label} must use only [A-Za-z0-9._:-]"
+        )));
+    }
+    Ok(trimmed)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ClientRequestId(String);
 
 impl ClientRequestId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
-        let mut value = value.into();
+        let value: String = value.into();
         validate_client_request_id(&value)?;
-        if value.len() != value.trim().len() {
-            value.truncate(value.trim_end().len());
-            value.drain(..value.len() - value.trim_start().len());
-        }
-        Ok(Self(value))
+        let trimmed = value.trim();
+        Ok(Self(if trimmed.len() == value.len() {
+            value
+        } else {
+            trimmed.to_owned()
+        }))
     }
 
     pub fn as_str(&self) -> &str {
@@ -59,6 +107,22 @@ impl AsRef<str> for RequestId {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ReplyAcceptedResponse {
+    pub success: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    pub delivery: String,
+    pub request_id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub room: String,
+    #[serde(rename = "type", default, deserialize_with = "nullable")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
